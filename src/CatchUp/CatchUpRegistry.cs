@@ -5,9 +5,11 @@ using System.Reflection;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Relics;
+using MegaCrit.Sts2.Core.Factories;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
@@ -106,12 +108,12 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         }
 
         var excludedRelics = new HashSet<ModelId>(guest.Relics.Select(r => r.Id));
-        var safeRelicPool = BuildSafeRelicPool(state, guest, excludedRelics);
-        for (int i = 0; i < relicCount && safeRelicPool.Count > 0; i++)
+        var detachedGrabBag = CloneGuestRelicGrabBag(guest, rng);
+        for (int i = 0; i < relicCount; i++)
         {
-            int pick = rng.NextInt(safeRelicPool.Count);
-            var chosen = safeRelicPool[pick];
-            safeRelicPool.RemoveAt(pick);
+            var rarity = RelicFactory.RollRarity(rng);
+            var chosen = detachedGrabBag.PullFromFront(rarity, r => !excludedRelics.Contains(r.Id), state)
+                         ?? RelicFactory.FallbackRelic;
             excludedRelics.Add(chosen.Id);
             rewards.Add(new RelicReward(chosen.ToMutable(), guest));
         }
@@ -123,21 +125,7 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
             foreach (var ancientId in visitedAncientIds)
             {
                 var ancient = ResolveAncient(ancientId);
-                var pool = GetRelicPoolForAncient(ancient, state, guest, excludedRelics);
-                if (pool.Count == 0)
-                    continue;
-
-                var candidates = new List<RelicModel>();
-                int pickCount = Math.Min(HistoryBellFormula.AncientRelicChoicesPerPick, pool.Count);
-                for (int i = 0; i < pickCount; i++)
-                {
-                    int pick = rng.NextInt(pool.Count);
-                    var chosen = pool[pick];
-                    pool.RemoveAt(pick);
-                    excludedRelics.Add(chosen.Id);
-                    candidates.Add(chosen);
-                }
-
+                var candidates = GenerateNativeAncientCandidates(ancient, state, guest, excludedRelics, rng);
                 if (candidates.Count > 0)
                 {
                     rewards.Add(new AncientRelicChoiceReward(ancient, candidates, guest));
@@ -162,31 +150,19 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         return rewards;
     }
 
-    private static List<RelicModel> BuildSafeRelicPool(
-        RunState state,
-        Player guest,
-        HashSet<ModelId> excludedIds)
+    /// <summary>
+    /// Clones <see cref="Player.RelicGrabBag"/> using STS2's native serialization so Safe-Sync relic
+    /// pulls follow the exact per-character, per-seed grab bag order without mutating live player or
+    /// shared grab bags.
+    /// </summary>
+    private static RelicGrabBag CloneGuestRelicGrabBag(Player guest, Rng fallbackRng)
     {
-        var pool = new List<RelicModel>();
-        foreach (var relic in ModelDb.AllRelics)
-        {
-            if (relic.Rarity is not (RelicRarity.Common or RelicRarity.Uncommon or RelicRarity.Rare))
-                continue;
-            if (excludedIds.Contains(relic.Id))
-                continue;
-            if (!relic.IsAllowed(state))
-                continue;
-            if (relic.Pool != null &&
-                guest.Character.RelicPool != null &&
-                relic.Pool != guest.Character.RelicPool &&
-                relic.Pool.GetType().Name.Contains("Character", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            pool.Add(relic);
-        }
-        pool.Sort((a, b) => StringComparer.Ordinal.Compare(a.Id.Entry, b.Id.Entry));
-        return pool;
+        if (guest.RelicGrabBag != null && guest.RelicGrabBag.IsPopulated)
+            return RelicGrabBag.FromSerializable(guest.RelicGrabBag.ToSerializable());
+
+        var fresh = new RelicGrabBag();
+        fresh.Populate(guest, fallbackRng);
+        return fresh;
     }
 
     private List<Reward> BuildRewardsCore(RunState state, Player guest, ulong? excludePlayerPresentId)
@@ -246,7 +222,7 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         rewards.AddRange(relicRewards);
 
         // 3. Specific visited Ancients: 1 native "choose 1 of 3" reward per visited Ancient,
-        //    drawn strictly from that specific Ancient's relic pool.
+        //    generated via STS2's own AncientEventModel.GenerateInitialOptionsWrapper().
         var visitedAncientIds = CatchUpHistoryScanner.GetVisitedAncientIds(state, excludePlayerPresentId);
         int ancientChoiceCount = 0;
         if (visitedAncientIds.Count > 0)
@@ -255,21 +231,7 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
             foreach (var ancientId in visitedAncientIds)
             {
                 var ancient = ResolveAncient(ancientId);
-                var pool = GetRelicPoolForAncient(ancient, state, guest, excludedIds);
-                if (pool.Count == 0)
-                    continue;
-
-                var candidates = new List<RelicModel>();
-                int pickCount = Math.Min(HistoryBellFormula.AncientRelicChoicesPerPick, pool.Count);
-                for (int i = 0; i < pickCount; i++)
-                {
-                    int pick = rng.NextInt(pool.Count);
-                    var chosen = pool[pick];
-                    pool.RemoveAt(pick);
-                    excludedIds.Add(chosen.Id);
-                    candidates.Add(chosen);
-                }
-
+                var candidates = GenerateNativeAncientCandidates(ancient, state, guest, excludedIds, rng);
                 if (candidates.Count > 0)
                 {
                     rewards.Add(new AncientRelicChoiceReward(ancient, candidates, guest));
@@ -362,6 +324,70 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
             return null;
         return ModelDb.AllAncients.FirstOrDefault(a => a.Id == id)
             ?? ModelDb.GetByIdOrNull<EventModel>(id) as AncientEventModel;
+    }
+
+    private static readonly MethodInfo? GenerateInitialOptionsWrapperMethod =
+        AccessTools.Method(typeof(AncientEventModel), "GenerateInitialOptionsWrapper");
+
+    /// <summary>
+    /// Generates Ancient relic candidates for <paramref name="guest"/> using STS2's own
+    /// <c>AncientEventModel.GenerateInitialOptionsWrapper()</c> (preserving Neow's 3-pool structure,
+    /// per-character <c>IsAllowedAtNeow</c> / <c>AllowedOptions</c> filters, and seed RNG), falling
+    /// back to <see cref="GetRelicPoolForAncient"/> if the event requires live room state.
+    /// </summary>
+    public static List<RelicModel> GenerateNativeAncientCandidates(
+        AncientEventModel? ancient,
+        RunState state,
+        Player guest,
+        HashSet<ModelId> excludedIds,
+        Rng rng)
+    {
+        var candidates = new List<RelicModel>();
+        if (ancient != null && GenerateInitialOptionsWrapperMethod != null)
+        {
+            try
+            {
+                var mutableAncient = (AncientEventModel)ancient.ToMutable();
+                AccessTools.Property(typeof(EventModel), nameof(EventModel.Owner))?.SetValue(mutableAncient, guest);
+                AccessTools.Property(typeof(EventModel), nameof(EventModel.Rng))?.SetValue(mutableAncient, rng);
+                if (GenerateInitialOptionsWrapperMethod.Invoke(mutableAncient, null) is System.Collections.IEnumerable options)
+                {
+                    foreach (var obj in options)
+                    {
+                        var relicProp = obj?.GetType().GetProperty("Relic");
+                        if (relicProp?.GetValue(obj) is RelicModel relic &&
+                            !excludedIds.Contains(relic.Id) &&
+                            relic.IsAllowed(state) &&
+                            !candidates.Any(c => c.Id == relic.Id))
+                        {
+                            excludedIds.Add(relic.Id);
+                            candidates.Add(relic.IsMutable ? relic : relic.ToMutable());
+                            if (candidates.Count >= HistoryBellFormula.AncientRelicChoicesPerPick)
+                                break;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[MidRunJoin] Native GenerateInitialOptionsWrapper failed for Ancient {ancient.Id.Entry}, falling back to AllowedOptions pool: {ex.Message}");
+            }
+        }
+
+        if (candidates.Count > 0)
+            return candidates;
+
+        var pool = GetRelicPoolForAncient(ancient, state, guest, excludedIds);
+        int pickCount = Math.Min(HistoryBellFormula.AncientRelicChoicesPerPick, pool.Count);
+        for (int i = 0; i < pickCount; i++)
+        {
+            int pick = rng.NextInt(pool.Count);
+            var chosen = pool[pick];
+            pool.RemoveAt(pick);
+            excludedIds.Add(chosen.Id);
+            candidates.Add(chosen);
+        }
+        return candidates;
     }
 
     public static List<RelicModel> GetRelicPoolForAncient(

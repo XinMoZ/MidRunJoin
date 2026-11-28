@@ -765,6 +765,33 @@ public static class FixtureTest
         Require(rngBeforeJson == rngAfterJson,
             "BuildSafeSyncRewards must not mutate guest.PlayerRng");
 
+        // Verify Safe-Sync relic pulls come strictly from guest's native RelicGrabBag (NEVER another character's exclusive relics!)
+        var otherCharRelicPools = new HashSet<RelicPoolModel>(
+            ModelDb.AllCharacters.Where(c => c.Id != safeGuest.Character.Id && c.RelicPool != null).Select(c => c.RelicPool!));
+        var safeTreasureRun = CloneRun(backfillCheck);
+        for (int t = 0; t < 12; t++)
+        {
+            var tr = new MapPointHistoryEntry { MapPointType = MapPointType.Treasure };
+            tr.Rooms.Add(new MapPointRoomHistoryEntry { RoomType = RoomType.Treasure });
+            tr.PlayerStats.Add(new PlayerMapPointHistoryEntry { PlayerId = 1, MaxHp = 80, CurrentHp = 80 });
+            safeTreasureRun.MapPointHistory[0].Add(tr);
+        }
+        var safeTreasureState = RunState.FromSerializable(safeTreasureRun);
+        var safeTreasureGuest = safeTreasureState.Players.First(p => p.NetId == 3);
+        var safeTreasureRewards = ((HistoryBellCatchUpFlow)CatchUpRegistry.Default).BuildSafeSyncRewards(safeTreasureState, safeTreasureGuest, isRestored: false);
+        int checkedSafeRelics = 0;
+        var relicProp = AccessTools.Property(typeof(RelicReward), "Relic") ?? AccessTools.Property(typeof(RelicReward), "Model");
+        var relicField = AccessTools.Field(typeof(RelicReward), "_relic");
+        foreach (var rr in safeTreasureRewards.OfType<RelicReward>())
+        {
+            var rm = (relicProp?.GetValue(rr) ?? relicField?.GetValue(rr)) as RelicModel;
+            Require(rm != null, "Safe-sync RelicReward must have a pre-populated RelicModel");
+            Require(rm!.Pool == null || !otherCharRelicPools.Contains(rm.Pool),
+                $"Safe-sync RelicReward leaked another character's exclusive relic: {rm.Id.Entry} (pool={rm.Pool?.GetType().Name}) for {safeTreasureGuest.Character.Id.Entry}");
+            checkedSafeRelics++;
+        }
+        Require(checkedSafeRelics >= 12, $"Expected >= 12 safe-sync RelicRewards for pool check, got {checkedSafeRelics}");
+
         // Verify Host Missing-Mod Warning Modal UI (vertical list of multiple missing-mod players + 2 buttons)
         var showOrRefresh = AccessTools.Method(missingModType, "ShowOrRefresh")!;
         var getIgnoreBtnText = AccessTools.Method(missingModType, "GetIgnoreButtonText")!;

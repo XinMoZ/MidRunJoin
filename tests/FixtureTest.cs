@@ -706,15 +706,57 @@ public static class FixtureTest
         Require(((System.Collections.IDictionary)loadForRun.Invoke(null, [cp3ForStash])!).Count == 0,
             "DeleteCurrentMultiplayerRun must clear stashed player cache");
 
-        // 5. Scheme B: early-floor history backfill + safe-sync markers + safe-sync rewards + host missing-mod modal
+        // 5. Scheme B: mod presence accuracy (complex mod lists, version tolerance, no false positives/negatives) +
+        //    early-floor history backfill + safe-sync markers + safe-sync rewards + host missing-mod modal
         var missingModType = typeof(MidRunJoin.Entry).Assembly.GetType("MidRunJoin.MissingModWarning")!;
         var containsMidRunJoin = AccessTools.Method(missingModType, "ContainsMidRunJoin")!;
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod", "MidRunJoin" }])!,
-            "ContainsMidRunJoin must detect MidRunJoin in mod list");
+        var hasMidRunJoinMod = AccessTools.Method(missingModType, "HasMidRunJoinMod")!;
+
+        // Exact match & compatible versions (0.5.0 / 0.5.1 / 0.5.2 / 0.6.0 / bare id / prerelease)
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0", "MidRunJoin-0.5.2" }])!,
+            "Must detect MidRunJoin-0.5.2 in mod list");
         Require((bool)containsMidRunJoin.Invoke(null, [new[] { "midrunjoin-0.5.0" }])!,
-            "ContainsMidRunJoin must match case-insensitively");
-        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod" }])!,
-            "ContainsMidRunJoin must return false when MidRunJoin is absent");
+            "Must accept compatible older version 0.5.0 (unchanged catch-up protocol)");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.1" }])!,
+            "Must accept compatible version 0.5.1");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.2-beta+abc" }])!,
+            "Must accept prerelease/build metadata suffix");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin" }])!,
+            "Must accept bare MidRunJoin id");
+
+        // Incompatible old version (< 0.5.0) must NOT pass
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.4.0" }])!,
+            "Incompatible old version 0.4.0 must be flagged");
+
+        // No false positives on similarly named mods!
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoinSmoke-1.0.0", "MidRunJoinHelper-0.5.2", "NotMidRunJoin-0.5.2", "MidRunJoin_Patch-1.0.0" }])!,
+            "Similarly named mods must NOT false-positive as MidRunJoin");
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0" }])!,
+            "Must return false when MidRunJoin is absent");
+
+        // Complex shuffled mod lists across PeerVersionInfo.Serialize -> PacketReader -> TryDeserialize roundtrip
+        var complexInfo = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
+        complexInfo.gameplayAffectingMods = [.. Enumerable.Range(1, 15).Select(i => $"GameplayMod_{i:D2}-1.{i}.0")];
+        complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "MidRunJoin-0.5.0", "BetaAudio-3.4.5"];
+        var pvWriter = new PacketWriter();
+        complexInfo.Serialize(pvWriter);
+        var pvReader = new PacketReader();
+        pvReader.Reset(pvWriter.Buffer);
+        var roundtrippedInfo = new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo();
+        Require(roundtrippedInfo.TryDeserialize(pvReader), "PeerVersionInfo roundtrip failed");
+        Require((bool)hasMidRunJoinMod.Invoke(null, [roundtrippedInfo])!,
+            "PeerVersionInfo roundtrip with complex shuffled mod list + MidRunJoin-0.5.0 must be detected");
+
+        // Same complex list WITHOUT MidRunJoin (only decoy MidRunJoinSmoke) must return false after roundtrip
+        complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "BetaAudio-3.4.5"];
+        var pvWriter2 = new PacketWriter();
+        complexInfo.Serialize(pvWriter2);
+        var pvReader2 = new PacketReader();
+        pvReader2.Reset(pvWriter2.Buffer);
+        var roundtrippedNoMod = new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo();
+        Require(roundtrippedNoMod.TryDeserialize(pvReader2), "PeerVersionInfo (no mod) roundtrip failed");
+        Require(!(bool)hasMidRunJoinMod.Invoke(null, [roundtrippedNoMod])!,
+            "PeerVersionInfo roundtrip with only MidRunJoinSmoke decoy must NOT false-positive");
 
         // Verify 4-band marker encoding/decoding (240..255)
         int mFullFresh = CatchUpCoordinator.EncodeFlowMarker(HistoryBellCatchUpFlow.FlowId, isRestored: false, safeSync: false);
@@ -1025,6 +1067,37 @@ public static class FixtureTest
 
             SetLobby((1, true), (2, true), (3, true), (4, true));
             Require(lobby.IsAboutToBeginGame(), "Complete 4P ready roster rejected");
+
+            // Verify host mod-presence logic on live LoadRunLobby:
+            // 1) Existing teammate (seat 2) without MidRunJoin must NOT show warning popup or block ready.
+            var processPeerVersion = AccessTools.Method(AccessTools.TypeByName("MidRunJoin.MissingModWarning"), "ProcessPeerVersionOnHost")!;
+            var unmoddedPeer = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
+            unmoddedPeer.gameplayAffectingMods = [];
+            unmoddedPeer.otherMods = [];
+            Require(!(bool)processPeerVersion.Invoke(null, [lobby, 2UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)unmoddedPeer])!,
+                "Existing teammate without MidRunJoin must NOT raise host warning popup");
+            Require(__instance.GetNodeOrNull<Control>("MidRunJoinMissingModModal") == null,
+                "Existing teammate without MidRunJoin must NOT attach warning modal");
+            Require(lobby.IsAboutToBeginGame(), "Existing teammate without MidRunJoin must NOT block IsAboutToBeginGame");
+
+            // 2) Newly joined guest (seat 3) WITH compatible older MidRunJoin-0.5.0 among many shuffled mods must NOT warn.
+            var moddedGuest3 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
+            moddedGuest3.gameplayAffectingMods = ["ModA-1.0.0", "ModB-2.0.0"];
+            moddedGuest3.otherMods = ["ZMod-1.0.0", "MidRunJoin-0.5.0", "AMod-3.0.0"];
+            Require(!(bool)processPeerVersion.Invoke(null, [lobby, 3UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)moddedGuest3])!,
+                "Guest 3 with compatible MidRunJoin-0.5.0 must NOT raise warning");
+
+            // 3) Newly joined guest (seat 4) with ONLY decoy MidRunJoinSmoke-1.0.0 MUST warn & block until ignored.
+            var decoyGuest4 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
+            decoyGuest4.gameplayAffectingMods = [];
+            decoyGuest4.otherMods = ["MidRunJoinSmoke-1.0.0", "OtherUi-2.0.0"];
+            Require((bool)processPeerVersion.Invoke(null, [lobby, 4UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)decoyGuest4])!,
+                "Guest 4 with only decoy MidRunJoinSmoke must raise host warning");
+            var liveWarnModal = __instance.GetNodeOrNull<Control>("MidRunJoinMissingModModal");
+            Require(liveWarnModal != null, "Warning modal must appear for unmodded newly joining guest 4");
+            Require(!lobby.IsAboutToBeginGame(), "Unacknowledged missing-mod guest 4 must block IsAboutToBeginGame");
+            (liveWarnModal!.FindChild("IgnoreMissingModButton", true, false) as Button)!.EmitSignal(BaseButton.SignalName.Pressed);
+            Require(lobby.IsAboutToBeginGame(), "Acknowledging missing-mod warning must unblock IsAboutToBeginGame");
 
             // Verify non-expanded (vanilla) run passthrough
             var expandedField = AccessTools.Field(AccessTools.TypeByName("MidRunJoin.JoinLobby"), "Expanded");

@@ -46,29 +46,88 @@ internal static class MissingModWarning
     internal const string IgnoreButtonName = "IgnoreMissingModButton";
     internal const string ToastName = "MidRunJoinToast";
 
+    /// <summary>
+    /// Exact mod manifest ID declared in <c>MidRunJoin.json</c>.
+    /// STS2 formats peer mod entries as <c>"{id}-{version}"</c> (e.g. <c>"MidRunJoin-0.5.2"</c>).
+    /// </summary>
+    internal const string ModId = "MidRunJoin";
+
+    /// <summary>
+    /// Minimum client version whose catch-up reward protocol (4-band 240..255 markers and Safe-Sync)
+    /// is compatible with this host without modifying catch-up behavior.
+    /// </summary>
+    internal static readonly Version MinCompatibleCatchUpVersion = new(0, 5, 0);
+
     private static readonly MethodInfo? BeginRunIfAllReadyMethod =
         AccessTools.Method(typeof(LoadRunLobby), "BeginRunForAllPlayersIfAllReady");
 
     internal static bool HasMidRunJoinMod(PeerVersionInfo versionInfo)
     {
-        return ContainsMidRunJoin(versionInfo.otherMods) ||
-               ContainsMidRunJoin(versionInfo.gameplayAffectingMods);
+        return ContainsCompatibleMidRunJoin(versionInfo.otherMods) ||
+               ContainsCompatibleMidRunJoin(versionInfo.gameplayAffectingMods);
     }
 
-    internal static bool ContainsMidRunJoin(IEnumerable<string>? modNames)
+    /// <summary>
+    /// Checks whether <paramref name="modNames"/> (in any order, regardless of other installed mods)
+    /// contains an exact match for <c>MidRunJoin</c> whose version is compatible with this host's
+    /// catch-up protocol (<see cref="MinCompatibleCatchUpVersion"/> or newer).
+    /// Rejects similarly named mods such as <c>MidRunJoinSmoke-1.0.0</c> or <c>MidRunJoinHelper-1.0.0</c>
+    /// to prevent false positives.
+    /// </summary>
+    internal static bool ContainsCompatibleMidRunJoin(IEnumerable<string>? modNames)
     {
         if (modNames == null)
             return false;
-        foreach (string name in modNames)
+
+        foreach (string raw in modNames)
         {
-            if (!string.IsNullOrWhiteSpace(name) &&
-                name.IndexOf("MidRunJoin", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (TryMatchMidRunJoinEntry(raw, out var version))
             {
-                return true;
+                if (version == null || version >= MinCompatibleCatchUpVersion)
+                    return true;
             }
         }
         return false;
     }
+
+    internal static bool TryMatchMidRunJoinEntry(string? rawEntry, out Version? parsedVersion)
+    {
+        parsedVersion = null;
+        if (string.IsNullOrWhiteSpace(rawEntry))
+            return false;
+
+        string entry = rawEntry.Trim();
+        if (entry.Equals(ModId, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // STS2 ModManager formats entries as "{manifest.id}-{manifest.version}".
+        if (!entry.StartsWith(ModId + "-", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string versionPart = entry.Substring(ModId.Length + 1).Trim();
+        if (versionPart.Length == 0)
+            return true;
+
+        // Strip optional leading 'v' and any prerelease/build metadata (-beta, +abc) before parsing numeric version.
+        if (versionPart[0] is 'v' or 'V')
+            versionPart = versionPart.Substring(1);
+        int metaIdx = versionPart.IndexOfAny(['-', '+']);
+        if (metaIdx >= 0)
+            versionPart = versionPart.Substring(0, metaIdx);
+
+        if (Version.TryParse(versionPart, out var v))
+        {
+            parsedVersion = new Version(v.Major, Math.Max(0, v.Minor), Math.Max(0, v.Build));
+            return true;
+        }
+
+        // Unparseable version suffix on an exact "MidRunJoin-..." entry: do not false-negative.
+        return true;
+    }
+
+    // Backwards-compatible alias used by tests.
+    internal static bool ContainsMidRunJoin(IEnumerable<string>? modNames) =>
+        ContainsCompatibleMidRunJoin(modNames);
 
     internal static string GetIgnoreButtonText(IReadOnlyCollection<MissingModPeerInfo> peers)
     {
@@ -369,48 +428,70 @@ internal static class MissingModWarning
         {
             if (__instance.NetService.Type != NetGameType.Host)
                 return;
-            if (!JoinLobby.TryGetExpandedSession(__instance.Run, out var session))
-                return;
             if (!__instance.Players.Any(p => p.id == senderId))
                 return;
 
             var hostService = (INetHostGameService)__instance.NetService;
-            var versionInfo = hostService.GetVersionInfoForPeer(senderId);
-            if (!versionInfo.HasValue || HasMidRunJoinMod(versionInfo.Value))
-                return;
-
-            session.HasAnyMissingModPeer = true;
-            session.AcknowledgedMissingModIds.Remove(senderId);
-
-            // Clear catch-up marker for this unmodded peer (if they were a guest) and downgrade
-            // any remaining pending guests in Run to Safe-Sync mode for subsequent joiners.
-            DowngradeRunMarkersForUnmoddedPeer(__instance.Run, senderId);
-
-            int seatIndex = __instance.Run.Players.FindIndex(p => p.NetId == senderId);
-            string displayName = SteamHelper.FormatPlayerIdentity(
-                senderId,
-                SteamHelper.TryGetPlayerName(senderId),
-                seatIndex >= 0 ? seatIndex + 1 : 0);
-            var role = session.GetPeerRole(senderId);
-            session.MissingModPeers[senderId] = new MissingModPeerInfo(senderId, displayName, role);
-
-            Log.Warn($"[MidRunJoin] Peer {senderId} ({displayName}, role={role}) joined without MidRunJoin; switching catch-up to safe-sync and alerting host.");
-
-            if (__instance.LobbyListener is Control hostScreen && GodotObject.IsInstanceValid(hostScreen))
-            {
-                ShowOrRefresh(hostScreen, session.GetSortedMissingModPeers(), () =>
-                {
-                    foreach (ulong id in session.MissingModPeers.Keys)
-                        session.AcknowledgedMissingModIds.Add(id);
-                    Log.Info($"[MidRunJoin] Host ignored missing-mod warning for {session.MissingModPeers.Count} peer(s).");
-                    BeginRunIfAllReadyMethod?.Invoke(__instance, null);
-                });
-            }
+            ProcessPeerVersionOnHost(__instance, senderId, hostService.GetVersionInfoForPeer(senderId));
         }
         catch (Exception ex)
         {
             Log.Warn($"[MidRunJoin] Failed during missing-mod lobby check for {senderId}: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Evaluates a connected peer's <see cref="PeerVersionInfo"/> on the host.
+    /// Returns <c>true</c> if a host-side missing-mod warning was raised (only for newly joining guests).
+    /// Existing teammates without MidRunJoin silently trigger Safe-Sync without showing a warning popup.
+    /// </summary>
+    internal static bool ProcessPeerVersionOnHost(LoadRunLobby lobby, ulong senderId, PeerVersionInfo? versionInfo)
+    {
+        if (!JoinLobby.TryGetExpandedSession(lobby.Run, out var session))
+            return false;
+        if (!versionInfo.HasValue || HasMidRunJoinMod(versionInfo.Value))
+            return false;
+
+        session.HasAnyMissingModPeer = true;
+
+        // Clear catch-up marker for this unmodded peer (if they were a guest) and downgrade
+        // any remaining pending guests in Run to Safe-Sync mode for subsequent joiners.
+        DowngradeRunMarkersForUnmoddedPeer(lobby.Run, senderId);
+
+        // Only alert the host when a NEWLY JOINING player (fresh guest or restored stashed guest)
+        // lacks a compatible MidRunJoin install. Existing teammates already in the save silently
+        // trigger Safe-Sync without popping up a warning modal.
+        if (!session.GuestIdSet.Contains(senderId))
+        {
+            Log.Info($"[MidRunJoin] Existing teammate {senderId} does not have MidRunJoin installed; silently switched catch-up to safe-sync without warning popup.");
+            return false;
+        }
+
+        session.AcknowledgedMissingModIds.Remove(senderId);
+
+        int seatIndex = lobby.Run.Players.FindIndex(p => p.NetId == senderId);
+        string displayName = SteamHelper.FormatPlayerIdentity(
+            senderId,
+            SteamHelper.TryGetPlayerName(senderId),
+            seatIndex >= 0 ? seatIndex + 1 : 0);
+        var role = session.GetPeerRole(senderId);
+        session.MissingModPeers[senderId] = new MissingModPeerInfo(senderId, displayName, role);
+
+        string otherModsLog = versionInfo.Value.otherMods != null ? string.Join(",", versionInfo.Value.otherMods) : "<null>";
+        string gameplayModsLog = versionInfo.Value.gameplayAffectingMods != null ? string.Join(",", versionInfo.Value.gameplayAffectingMods) : "<null>";
+        Log.Warn($"[MidRunJoin] Joining guest {senderId} ({displayName}, role={role}) lacks compatible MidRunJoin (>= {MinCompatibleCatchUpVersion}); otherMods=[{otherModsLog}], gameplayMods=[{gameplayModsLog}].");
+
+        if (lobby.LobbyListener is Control hostScreen && GodotObject.IsInstanceValid(hostScreen))
+        {
+            ShowOrRefresh(hostScreen, session.GetSortedMissingModPeers(), () =>
+            {
+                foreach (ulong id in session.MissingModPeers.Keys)
+                    session.AcknowledgedMissingModIds.Add(id);
+                Log.Info($"[MidRunJoin] Host ignored missing-mod warning for {session.MissingModPeers.Count} peer(s).");
+                BeginRunIfAllReadyMethod?.Invoke(lobby, null);
+            });
+        }
+        return true;
     }
 
     [HarmonyPostfix, HarmonyPatch(typeof(LoadRunLobby), "OnDisconnectedFromClientAsHost")]

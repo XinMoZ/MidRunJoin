@@ -13,6 +13,7 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 
 namespace MidRunJoin.CatchUp;
 
@@ -128,6 +129,23 @@ public static class CatchUpCoordinator
         }
     }
 
+    [HarmonyPostfix, HarmonyPatch(typeof(RunManager), nameof(RunManager.ToSave))]
+    private static void StripMarkersFromSavedRun(SerializableRun __result)
+    {
+        if (__result?.Players == null)
+            return;
+        foreach (var player in __result.Players)
+        {
+            if (player.Relics == null)
+                continue;
+            foreach (var relic in player.Relics)
+            {
+                if (relic.FloorAddedToDeck >= MarkerBase)
+                    relic.FloorAddedToDeck = 1;
+            }
+        }
+    }
+
     [HarmonyPostfix, HarmonyPatch(typeof(NGame), nameof(NGame.LoadRun))]
     private static void AfterLoadRun(ref Task __result)
     {
@@ -164,10 +182,19 @@ public static class CatchUpCoordinator
             var pending = new List<(Player Guest, string FlowId, bool IsRestored, bool SafeSync, int RawMarker)>();
             foreach (var player in state.Players)
             {
-                int rawMarker = player.Relics.FirstOrDefault(r => r.FloorAddedToDeck >= MarkerBase)?.FloorAddedToDeck ?? 0;
+                var markedRelic = player.Relics.FirstOrDefault(r => r.FloorAddedToDeck >= MarkerBase);
+                int rawMarker = markedRelic?.FloorAddedToDeck ?? 0;
                 if (TryConsumeMarker(player, out string flowId, out bool isRestored, out bool safeSync))
                 {
                     bool effectiveSafeSync = safeSync || forceSafeSync;
+                    // CRITICAL for ChecksumTracker parity with unmodded peers:
+                    // Unmodded peers do not run MidRunJoin, so their live RelicModel.FloorAddedToDeck
+                    // stays at rawMarker (e.g. 244). In Safe-Sync mode we preserve rawMarker on the
+                    // live RelicModel so NetFullCombatState checksums match 100% across modded & unmodded
+                    // peers, while AfterRunStateToSerializable strips >= 240 to 1 on disk saves.
+                    if (effectiveSafeSync && markedRelic != null)
+                        markedRelic.FloorAddedToDeck = rawMarker;
+
                     Log.Info(
                         $"[MidRunJoin] Catch-up decision for guest {player.NetId}: " +
                         $"AllJoiningGuestsCompatible={allGuestsCompat}, AllPeersHaveMidRunJoin={allPeersHaveMod}, " +

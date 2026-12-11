@@ -38,6 +38,15 @@ internal static class Candidate
         if (run.VisitedMapCoords == null || run.VisitedMapCoords.Count == 0)
             return false;
 
+        // Check the actual recorded room type first: an Unknown (???) map node can roll a Monster/Elite
+        // encounter whose MapPointType is still Unknown while its RoomType is Monster/Elite.
+        var latestEntry = run.MapPointHistory?.LastOrDefault(act => act.Count > 0)?.LastOrDefault();
+        var latestRoom = latestEntry?.Rooms?.LastOrDefault();
+        if (latestRoom != null && latestRoom.RoomType is MegaCrit.Sts2.Core.Rooms.RoomType.Monster
+                                                      or MegaCrit.Sts2.Core.Rooms.RoomType.Elite
+                                                      or MegaCrit.Sts2.Core.Rooms.RoomType.Boss)
+            return true;
+
         var latestCoord = run.VisitedMapCoords[^1];
         if (run.CurrentActIndex >= 0 && run.CurrentActIndex < run.Acts.Count)
         {
@@ -56,7 +65,6 @@ internal static class Candidate
             }
         }
 
-        var latestEntry = run.MapPointHistory?.LastOrDefault(act => act.Count > 0)?.LastOrDefault();
         return latestEntry != null && IsCombatPointType(latestEntry.MapPointType);
     }
 

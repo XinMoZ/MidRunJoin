@@ -46,6 +46,7 @@ public static class FixtureTest
             new Harmony("xinmo.MidRunJoin.Smoke").CreateClassProcessor(typeof(FixtureTest)).Patch();
         if (CommandLineHelper.HasArg("midrunjoin-e2e"))
             E2ETest.Init();
+            FullRunStressTest.Init();
     }
 
     [HarmonyPrefix, HarmonyPatch(typeof(NMainMenu), "CheckCommandLineArgs")]

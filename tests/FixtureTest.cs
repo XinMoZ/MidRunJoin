@@ -197,6 +197,61 @@ public static class FixtureTest
         var actStartCand = InvokePrepare(actStart, [new GuestSpec(3, ironclad)], null, HistoryBellCatchUpFlow.FlowId);
         Require(actStartCand.Players.Count == 3, "Act-start map save with catch-up should be accepted");
 
+        // 8b. Unresolved Unknown (?) node at room-entry save (VisitedMapCoords ahead of MapPointHistory):
+        //     Must accurately predict Monster/Elite rolls as combat-start (blocking catch-up) while allowing
+        //     Event rolls and non-combat Shop nodes even if the previous floor in MapPointHistory was Monster!
+        var savedMap = validMapCp.Acts[0].SavedMap!;
+        var unknownPt = savedMap.Points.FirstOrDefault(p => p.PointType == MapPointType.Unknown);
+        if (unknownPt != null)
+        {
+            var priorUnknownHistory = new MapPointHistoryEntry
+            {
+                MapPointType = MapPointType.Unknown,
+                Rooms = [new MapPointRoomHistoryEntry { RoomType = RoomType.Event }],
+                PlayerStats = validMapCp.Players.Select(p => new PlayerMapPointHistoryEntry { PlayerId = p.NetId, MaxHp = p.MaxHp, CurrentHp = p.CurrentHp }).ToList()
+            };
+
+            var unknownMonster = CloneRun(validMapCp);
+            unknownMonster.PreFinishedRoom = null;
+            // Include 3 prior Unknown rooms in history so STS2's first-run (NumberOfRuns==0) scripted
+            // first-3-'?' tutorial sequence (Event, Event, Monster) falls through to normal odds rolling.
+            for (int u = 0; u < 3; u++)
+            {
+                unknownMonster.MapPointHistory[0].Add(priorUnknownHistory);
+                unknownMonster.VisitedMapCoords.Add(unknownPt.Coord);
+            }
+            // Add the 4th (unresolved, room-entry) Unknown coord without a corresponding MapPointHistory entry
+            unknownMonster.VisitedMapCoords.Add(unknownPt.Coord);
+            var tmpMonsterState = RunState.FromSerializable(unknownMonster);
+            tmpMonsterState.Odds.UnknownMapPoint.MonsterOdds = 1f;
+            tmpMonsterState.Odds.UnknownMapPoint.EliteOdds = 0f;
+            tmpMonsterState.Odds.UnknownMapPoint.TreasureOdds = 0f;
+            tmpMonsterState.Odds.UnknownMapPoint.ShopOdds = 0f;
+            unknownMonster.SerializableOdds = tmpMonsterState.Odds.ToSerializable();
+            ExpectInvalidOp(() => InvokePrepare(unknownMonster, [new GuestSpec(3, ironclad)], null, HistoryBellCatchUpFlow.FlowId),
+                "Unresolved Unknown (?) node rolling Monster must block catch-up");
+
+            var unknownEvent = CloneRun(unknownMonster);
+            var tmpEventState = RunState.FromSerializable(unknownEvent);
+            tmpEventState.Odds.UnknownMapPoint.MonsterOdds = 0f;
+            tmpEventState.Odds.UnknownMapPoint.EliteOdds = 0f;
+            tmpEventState.Odds.UnknownMapPoint.TreasureOdds = 0f;
+            tmpEventState.Odds.UnknownMapPoint.ShopOdds = 0f;
+            unknownEvent.SerializableOdds = tmpEventState.Odds.ToSerializable();
+            var unknownEventCand = InvokePrepare(unknownEvent, [new GuestSpec(3, ironclad)], null, HistoryBellCatchUpFlow.FlowId);
+            Require(unknownEventCand.Players.Count == 3, "Unresolved Unknown (?) node rolling Event should allow catch-up");
+        }
+
+        var shopPt = savedMap.Points.FirstOrDefault(p => p.PointType == MapPointType.Shop);
+        if (shopPt != null)
+        {
+            var shopAfterMonster = CloneRun(validMapCp);
+            shopAfterMonster.PreFinishedRoom = null;
+            shopAfterMonster.VisitedMapCoords.Add(shopPt.Coord);
+            var shopCand = InvokePrepare(shopAfterMonster, [new GuestSpec(3, ironclad)], null, HistoryBellCatchUpFlow.FlowId);
+            Require(shopCand.Players.Count == 3, "Shop room-entry save after previous Monster floor should allow catch-up");
+        }
+
         Log.Info($"[MidRunJoinSmoke] PASS: RejectionAndAllSaveStatesMatrix ({checkCount} checks)");
     }
 

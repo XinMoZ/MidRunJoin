@@ -127,6 +127,8 @@ public static class Entry
         var me = state != null ? LocalContext.GetMe(state) : null;
         if (state == null || me == null)
             return;
+        if (RunManager.Instance.IsChangingRooms)
+            return;
 
         if (_mode == "stress")
         {
@@ -366,6 +368,11 @@ public static class Entry
         if (!IsLocalPlayPhaseStrict(me))
             return;
 
+        // Match FullRunStressTest: when Host is about to run victory-assist 'kill all', avoid enqueueing
+        // concurrent PlayCardAction requests that can race with DevConsole combat termination across peers.
+        if (cs.RoundNumber >= 2 || state.Players.Any(p => !p.Creature.IsAlive || p.Creature.CurrentHp * 100 <= p.Creature.MaxHp * 60))
+            return;
+
         int turnKey = state.TotalFloor * 1000 + cs.RoundNumber;
         if (turnKey != _lastTurnPlayedKey)
         {
@@ -512,6 +519,7 @@ public static class Entry
                && !cm.IsStarting
                && !cm.IsEnemyTurnStarted
                && !cm.IsOverOrEnding
+               && RunManager.Instance.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.PlayPhase
                && cm.IsPartOfPlayerTurn(me)
                && me.PlayerCombatState != null
                && me.PlayerCombatState.Hand.Cards.Count > 0;

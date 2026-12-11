@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -12,6 +13,7 @@ using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 
@@ -207,12 +209,51 @@ public static class CatchUpCoordinator
             if (pending.Count == 0)
                 return;
 
+            if (IsInActiveCombat(state))
+            {
+                Log.Warn("[MidRunJoin] Loaded into active combat with pending catch-up rewards; deferring catch-up until entering a non-combat room to prevent multiplayer desync.");
+                ScheduleDeferredCatchUpAfterCombat(state, pending);
+                return;
+            }
+
             _ = TaskHelper.RunSafely(RunAllPendingGuestCatchUpsAsync(state, pending));
         }
         catch (Exception ex)
         {
             Log.Error($"[MidRunJoin] Failed to schedule catch-up rewards: {ex}");
         }
+    }
+
+    private static bool IsInActiveCombat(RunState state)
+    {
+        if (CombatManager.Instance.IsInProgress)
+            return true;
+        if (state.CurrentRoom is CombatRoom combatRoom && !combatRoom.IsPreFinished)
+            return true;
+        return false;
+    }
+
+    private static void ScheduleDeferredCatchUpAfterCombat(
+        RunState state,
+        List<(Player Guest, string FlowId, bool IsRestored, bool SafeSync, int RawMarker)> pending)
+    {
+        Action? onRoomEntered = null;
+        onRoomEntered = () =>
+        {
+            var current = RunManager.Instance.DebugOnlyGetState();
+            if (!ReferenceEquals(current, state))
+            {
+                RunManager.Instance.RoomEntered -= onRoomEntered;
+                return;
+            }
+            if (IsInActiveCombat(state))
+                return;
+
+            RunManager.Instance.RoomEntered -= onRoomEntered;
+            Log.Info($"[MidRunJoin] Deferred catch-up firing now on non-combat room ({state.CurrentRoom?.RoomType}).");
+            _ = TaskHelper.RunSafely(RunAllPendingGuestCatchUpsAsync(state, pending));
+        };
+        RunManager.Instance.RoomEntered += onRoomEntered;
     }
 
     private static async Task RunAllPendingGuestCatchUpsAsync(

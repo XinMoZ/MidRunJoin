@@ -4,11 +4,13 @@ using System.Linq;
 using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.AutoSlay.Helpers;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.DevConsole;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Helpers;
@@ -19,9 +21,14 @@ using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Cards;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Debug;
+using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
@@ -184,6 +191,7 @@ internal static class E2ETest
         if (lobby == null || lobby.Players.Count < 2)
             return;
         _lobbyReadySent = true;
+        try { SaveManager.Instance.SetFtuesEnabled(false); } catch { }
         SaveManager.Instance.MarkFtueAsComplete("accept_tutorials_ftue");
         SaveManager.Instance.MarkFtueAsComplete("combat_reward_ftue");
         SaveManager.Instance.MarkFtueAsComplete("combat_rules_ftue");
@@ -210,6 +218,7 @@ internal static class E2ETest
         if (expectedPlayers == 0 || ____runLobby is not { } lobby || lobby.Players.Count < expectedPlayers)
             return;
         _lobbyReadySent = true;
+        try { SaveManager.Instance.SetFtuesEnabled(false); } catch { }
         SaveManager.Instance.MarkFtueAsComplete("accept_tutorials_ftue");
         SaveManager.Instance.MarkFtueAsComplete("combat_reward_ftue");
         SaveManager.Instance.MarkFtueAsComplete("combat_rules_ftue");
@@ -456,9 +465,65 @@ internal static class E2ETest
                     return;
                 }
             }
-            if (NMapScreen.Instance?.IsOpen == true || (_phase2CombatEntered ? _phase2RewardsProceedSent : _phase2PreFinishedProceedSent))
+            // If an intermediate non-combat room (Shop / Event / RestSite / Treasure) is visited before 4P combat
+            // (common in Act 2 where row-2 nodes may not include a Monster), handle it and keep advancing to combat.
+            if (!_phase2CombatEntered)
             {
-                if (!_phase2CombatEntered && _mapVoteSentForVisitedCount.Count > 0)
+                if (RunManager.Instance.IsChangingRooms)
+                    return;
+                if (NOverlayStack.Instance?.Peek() is { } overlay && overlay is not NRewardsScreen)
+                {
+                    if (HandleEventSelectionOverlay(overlay))
+                    {
+                        _cooldown = 0.5;
+                        return;
+                    }
+                }
+                if (state.CurrentRoom is EventRoom)
+                {
+                    if (NEventRoom.Instance == null)
+                        return;
+                    if (HandleEventIfActive(state, me, preferProceed: true))
+                        return;
+                    var ev = TryGetLocalEvent();
+                    if (ev == null || !ev.IsFinished)
+                        return;
+                }
+                else if (state.CurrentRoom is RestSiteRoom)
+                {
+                    int fk = state.CurrentActIndex * 100 + state.VisitedMapCoords.Count;
+                    if (_lastRestFloor != fk)
+                    {
+                        _lastRestFloor = fk;
+                        _ = TaskHelper.RunSafely(RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(0));
+                        _cooldown = 1.0;
+                        return;
+                    }
+                }
+                else if (state.CurrentRoom is TreasureRoom)
+                {
+                    int fk = state.CurrentActIndex * 100 + state.VisitedMapCoords.Count;
+                    if (_lastTreasureFloor != fk)
+                    {
+                        var relics = RunManager.Instance.TreasureRoomRelicSynchronizer.CurrentRelics;
+                        if (relics != null)
+                        {
+                            _lastTreasureFloor = fk;
+                            if (relics.Count > 0)
+                                RunManager.Instance.TreasureRoomRelicSynchronizer.PickRelicLocally((int)(me.NetId - 1) % relics.Count);
+                            else
+                                RunManager.Instance.TreasureRoomRelicSynchronizer.SkipRelicLocally();
+                            _cooldown = 1.2;
+                        }
+                        return;
+                    }
+                }
+            }
+            if (NMapScreen.Instance?.IsOpen == true
+                || state.CurrentRoom is MerchantRoom
+                || (_phase2CombatEntered ? _phase2RewardsProceedSent : (_phase2PreFinishedProceedSent && (me.NetId <= 2 || _guestBellRewardsDone))))
+            {
+                if (RunManager.Instance.IsChangingRooms)
                     return;
                 VoteForNextNode(state, me, state.VisitedMapCoords.Count, preferMonster: true, requireMonsterChild: false);
             }
@@ -619,9 +684,11 @@ internal static class E2ETest
                 int upgradeCount = rewardsSet.Rewards.Count(r => r.GetType().Name.Contains("CardUpgradeReward", StringComparison.Ordinal));
                 int removalCount = rewardsSet.Rewards.OfType<CardRemovalReward>().Count();
                 int cardCount = rewardsSet.Rewards.OfType<CardReward>().Count();
-                Log.Info($"[MidRunJoinE2E] LATEGAME_BELL_BREAKDOWN peer={me.NetId} total={rewardsSet.Rewards.Count} relics={relicCount} upgrades={upgradeCount} removals={removalCount} cards={cardCount}");
+                var scannedCounts = CatchUpHistoryScanner.Scan(RunManager.Instance.DebugOnlyGetState()!);
+                int expectedUpgrades = scannedCounts.RestSites / 2;
+                Log.Info($"[MidRunJoinE2E] LATEGAME_BELL_BREAKDOWN peer={me.NetId} total={rewardsSet.Rewards.Count} relics={relicCount} upgrades={upgradeCount} (expected={expectedUpgrades} from {scannedCounts.RestSites} rests) removals={removalCount} cards={cardCount}");
                 Require(relicCount >= 1, $"LateGame guest {me.NetId} expected >= 1 RelicReward, got {relicCount}");
-                Require(upgradeCount >= 1, $"LateGame guest {me.NetId} expected >= 1 CardUpgradeReward (from RestSites), got {upgradeCount}");
+                Require(upgradeCount == expectedUpgrades, $"LateGame guest {me.NetId} expected {expectedUpgrades} CardUpgradeReward(s) (from {scannedCounts.RestSites} RestSites), got {upgradeCount}");
                 Require(removalCount >= 1, $"LateGame guest {me.NetId} expected >= 1 CardRemovalReward (from Act 1 Boss), got {removalCount}");
                 Require(cardCount >= 4, $"LateGame guest {me.NetId} expected >= 4 CardRewards, got {cardCount}");
 
@@ -653,14 +720,16 @@ internal static class E2ETest
     {
         int floorKey = state.CurrentActIndex * 100 + state.VisitedMapCoords.Count;
 
-        // Target reached: We defeated Act 1 Boss, entered Act 2 (CurrentActIndex >= 1), cleared Act 2 start, and entered Act 2 combat!
-        if (state.CurrentActIndex >= 1 && state.CurrentRoom is CombatRoom && CombatManager.Instance.IsInProgress && IsLocalPlayPhase(me))
+        // Target reached: We defeated Act 1 Boss, entered Act 2 (CurrentActIndex >= 1), beat Act 2's first combat,
+        // and returned to the Map (PreFinishedRoom != null) so Phase 2 loads a clean post-combat map checkpoint!
+        if (state.CurrentActIndex >= 1 && !CombatManager.Instance.IsInProgress && _lastRewardsFloor == floorKey && NMapScreen.Instance?.IsOpen == true)
         {
             if (me.NetId == 1)
             {
                 var saved = SaveManager.Instance.LoadAndCanonicalizeMultiplayerRunSave(1);
                 Require(saved.SaveData != null, "LateGame P1 host save missing");
                 Require(saved.SaveData!.CurrentActIndex >= 1, $"Expected Act 2+ save, got CurrentActIndex={saved.SaveData.CurrentActIndex}");
+                Require(saved.SaveData.PreFinishedRoom != null, "Expected PreFinishedRoom != null for Act 2 post-combat map checkpoint");
                 var counts = CatchUpHistoryScanner.Scan(state);
                 Log.Info($"[MidRunJoinE2E] LATEGAME_P1_SAVE act={state.CurrentActIndex + 1} floor={state.TotalFloor} acts={state.MapPointHistory.Count} monsters={counts.MonsterCombats} elites={counts.EliteCombats} bosses={counts.BossCombats} rests={counts.RestSites} treasures={counts.TreasureRooms} ancients={counts.AncientRooms} unknownOrShop={counts.UnknownAndShopRooms}");
             }
@@ -669,15 +738,15 @@ internal static class E2ETest
             return;
         }
 
-        // 1. Active combat (Monster / Elite / Boss): host immediately sends 'kill all'
+        // 1. Active combat (Monster / Elite / Boss): host sends 'kill all' (allow retry for death-spawn enemies like PhrogParasite -> Wriggler)
         if (CombatManager.Instance.IsInProgress)
         {
-            if (IsLocalPlayPhase(me) && me.NetId == 1 && _lastKillFloor != floorKey)
+            if (IsLocalPlayPhase(me) && me.NetId == 1 && !RunManager.Instance.ActionExecutor.IsRunning && RunManager.Instance.ActionQueueSet.IsEmpty)
             {
                 _lastKillFloor = floorKey;
                 Log.Info($"[MidRunJoinE2E] LateGameP1 host 'kill all' at act={state.CurrentActIndex + 1} floor={state.TotalFloor} room={state.CurrentRoom?.RoomType}");
                 RunConsoleCommand("kill all");
-                _cooldown = 0.6;
+                _cooldown = 1.5;
             }
             return;
         }
@@ -700,6 +769,16 @@ internal static class E2ETest
                     RunManager.Instance.ProceedFromTerminalRewardsScreen();
                 }
                 _cooldown = 0.7;
+                return;
+            }
+        }
+
+        // 2b. Non-reward overlays opened by events (e.g. EVENT.SAPPHIRE_SEED card upgrade/enchant selection, card rewards, relic picks)
+        if (NOverlayStack.Instance?.Peek() is { } topOverlay && topOverlay is not NRewardsScreen)
+        {
+            if (HandleEventSelectionOverlay(topOverlay))
+            {
+                _cooldown = 0.5;
                 return;
             }
         }
@@ -765,7 +844,12 @@ internal static class E2ETest
             || (state.CurrentRoom is EventRoom)
             || (_lastRewardsFloor == floorKey);
         if (canVote)
-            VoteForNextNodeLateGame(state, me, floorKey);
+        {
+            if (state.CurrentActIndex >= 1)
+                VoteForNextNode(state, me, floorKey, preferMonster: true, requireMonsterChild: true);
+            else
+                VoteForNextNodeLateGame(state, me, floorKey);
+        }
     }
 
     private static void VoteForNextNodeLateGame(RunState state, Player me, int floorKey)
@@ -992,6 +1076,88 @@ internal static class E2ETest
         return null;
     }
 
+    private static bool HandleEventSelectionOverlay(IOverlayScreen topOverlay)
+    {
+        if (topOverlay is NCardRewardSelectionScreen cardReward)
+        {
+            var holders = UiHelper.FindAll<NCardHolder>(cardReward);
+            if (holders.Count > 0)
+            {
+                holders[0].EmitSignal(NCardHolder.SignalName.Pressed, holders[0]);
+                return true;
+            }
+        }
+
+        if (topOverlay is NChooseACardSelectionScreen chooseCard)
+        {
+            var holders = UiHelper.FindAll<NCardHolder>(chooseCard);
+            if (holders.Count > 0)
+            {
+                holders[0].EmitSignal(NCardHolder.SignalName.Pressed, holders[0]);
+                return true;
+            }
+        }
+
+        if (topOverlay is NChooseARelicSelection chooseRelic)
+        {
+            var clickables = UiHelper.FindAll<NClickableControl>(chooseRelic).Where(c => c.Visible && c.IsEnabled).ToList();
+            if (clickables.Count > 0)
+            {
+                clickables[0].EmitSignal(NClickableControl.SignalName.Released, clickables[0]);
+                return true;
+            }
+        }
+
+        if (topOverlay is Control ctrl)
+        {
+            var previewContainer = ctrl.GetNodeOrNull<Control>("%PreviewContainer");
+            if (previewContainer?.Visible == true)
+            {
+                var previewConfirm = previewContainer.GetNodeOrNull<NConfirmButton>("%PreviewConfirm");
+                if (previewConfirm != null && previewConfirm.IsEnabled)
+                {
+                    previewConfirm.EmitSignal(NClickableControl.SignalName.Released, previewConfirm);
+                    return true;
+                }
+            }
+
+            var confirms = UiHelper.FindAll<NConfirmButton>(ctrl).Where(b => b.Visible && b.IsEnabled).ToList();
+            if (confirms.Count > 0)
+            {
+                confirms[0].EmitSignal(NClickableControl.SignalName.Released, confirms[0]);
+                return true;
+            }
+
+            var gridHolders = UiHelper.FindAll<NGridCardHolder>(ctrl).Where(h => h.Visible).ToList();
+            if (gridHolders.Count > 0)
+            {
+                var pick = gridHolders[0];
+                var grid = UiHelper.FindFirst<NCardGrid>(ctrl);
+                if (grid != null && topOverlay is NSimpleCardSelectScreen)
+                    grid.EmitSignal(NCardGrid.SignalName.HolderPressed, pick);
+                else
+                    pick.EmitSignal(NCardHolder.SignalName.Pressed, pick);
+                return true;
+            }
+
+            var anyHolders = UiHelper.FindAll<NCardHolder>(ctrl).Where(h => h.Visible).ToList();
+            if (anyHolders.Count > 0)
+            {
+                anyHolders[0].EmitSignal(NCardHolder.SignalName.Pressed, anyHolders[0]);
+                return true;
+            }
+
+            var proceedBtns = UiHelper.FindAll<NProceedButton>(ctrl).Where(b => b.Visible && b.IsEnabled).ToList();
+            if (proceedBtns.Count > 0)
+            {
+                proceedBtns[0].EmitSignal(NClickableControl.SignalName.Released, proceedBtns[0]);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsLocalPlayPhase(Player me)
     {
         var cm = CombatManager.Instance;
@@ -999,6 +1165,7 @@ internal static class E2ETest
                && !cm.IsStarting
                && !cm.IsEnemyTurnStarted
                && !cm.IsOverOrEnding
+               && RunManager.Instance.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.PlayPhase
                && cm.IsPartOfPlayerTurn(me)
                && me.PlayerCombatState != null
                && me.PlayerCombatState.Hand.Cards.Count > 0;

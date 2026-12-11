@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Random;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Runs.History;
 using MegaCrit.Sts2.Core.Saves;
@@ -28,8 +29,9 @@ internal static class Candidate
     /// <summary>
     /// Returns <c>true</c> when loading <paramref name="run"/> enters directly into the start of a combat
     /// (<see cref="SerializableRun.PreFinishedRoom"/> is <c>null</c> and the latest visited map point is
-    /// a Monster, Elite, or Boss encounter). Offering catch-up rewards during an active combat mutates
-    /// combat decks/relics mid-fight and causes multiplayer desync, so catch-up is blocked in this state.
+    /// a Monster, Elite, Boss, or an Unknown (<c>?</c>) node that resolves into a combat encounter).
+    /// Offering catch-up rewards during an active combat mutates combat decks/relics mid-fight and causes
+    /// multiplayer desync, so catch-up is blocked in this state.
     /// </summary>
     internal static bool IsCombatStartSave(SerializableRun run)
     {
@@ -38,14 +40,13 @@ internal static class Candidate
         if (run.VisitedMapCoords == null || run.VisitedMapCoords.Count == 0)
             return false;
 
-        // Check the actual recorded room type first: an Unknown (???) map node can roll a Monster/Elite
-        // encounter whose MapPointType is still Unknown while its RoomType is Monster/Elite.
-        var latestEntry = run.MapPointHistory?.LastOrDefault(act => act.Count > 0)?.LastOrDefault();
-        var latestRoom = latestEntry?.Rooms?.LastOrDefault();
-        if (latestRoom != null && latestRoom.RoomType is MegaCrit.Sts2.Core.Rooms.RoomType.Monster
-                                                      or MegaCrit.Sts2.Core.Rooms.RoomType.Elite
-                                                      or MegaCrit.Sts2.Core.Rooms.RoomType.Boss)
-            return true;
+        IReadOnlyList<MapPointHistoryEntry>? currentActHistory =
+            run.MapPointHistory != null && run.CurrentActIndex >= 0 && run.CurrentActIndex < run.MapPointHistory.Count
+                ? run.MapPointHistory[run.CurrentActIndex]
+                : run.MapPointHistory?.LastOrDefault(act => act.Count > 0);
+        bool currentFloorRecordedInHistory =
+            currentActHistory != null && currentActHistory.Count >= run.VisitedMapCoords.Count;
+        var latestEntry = currentActHistory?.LastOrDefault();
 
         var latestCoord = run.VisitedMapCoords[^1];
         if (run.CurrentActIndex >= 0 && run.CurrentActIndex < run.Acts.Count)
@@ -57,19 +58,100 @@ internal static class Candidate
                     return true;
                 if (savedMap.SecondBossPoint != null && savedMap.SecondBossPoint.Coord.Equals(latestCoord))
                     return true;
+
+                SerializableMapPoint? point = null;
                 if (savedMap.StartingPoint != null && savedMap.StartingPoint.Coord.Equals(latestCoord))
-                    return IsCombatPointType(savedMap.StartingPoint.PointType);
-                var point = savedMap.Points?.FirstOrDefault(p => p.Coord.Equals(latestCoord));
+                    point = savedMap.StartingPoint;
+                else
+                    point = savedMap.Points?.FirstOrDefault(p => p.Coord.Equals(latestCoord));
+
                 if (point != null)
-                    return IsCombatPointType(point.PointType);
+                {
+                    if (IsCombatPointType(point.PointType))
+                        return true;
+                    if (point.PointType == MapPointType.Unknown)
+                    {
+                        if (currentFloorRecordedInHistory)
+                            return IsCombatRoomEntry(latestEntry);
+                        // At room-entry save time, STS2 has appended latestCoord to VisitedMapCoords
+                        // BEFORE recording its MapPointHistoryEntry or rolling UnknownMapPointOdds.
+                        // Simulate the roll on a detached RunState to predict whether loading enters combat.
+                        return PredictUnknownNodeIsCombat(run, savedMap, point, latestEntry);
+                    }
+                    return false;
+                }
             }
         }
 
-        return latestEntry != null && IsCombatPointType(latestEntry.MapPointType);
+        if (currentFloorRecordedInHistory && latestEntry != null)
+            return IsCombatRoomEntry(latestEntry) || IsCombatPointType(latestEntry.MapPointType);
+
+        return latestEntry != null && (IsCombatRoomEntry(latestEntry) || IsCombatPointType(latestEntry.MapPointType));
     }
+
+    private static bool IsCombatRoomEntry(MapPointHistoryEntry? entry)
+    {
+        var latestRoom = entry?.Rooms?.LastOrDefault();
+        return latestRoom != null && IsCombatRoomType(latestRoom.RoomType);
+    }
+
+    private static bool IsCombatRoomType(RoomType rt) =>
+        rt is RoomType.Monster or RoomType.Elite or RoomType.Boss;
 
     private static bool IsCombatPointType(MapPointType pt) =>
         pt is MapPointType.Monster or MapPointType.Elite or MapPointType.Boss;
+
+    private static bool PredictUnknownNodeIsCombat(
+        SerializableRun run,
+        SerializableActMap savedMap,
+        SerializableMapPoint currentSavedPoint,
+        MapPointHistoryEntry? previousEntry)
+    {
+        try
+        {
+            var detached = RunState.FromSerializable(run);
+            var nextPoints = BuildChildMapPoints(savedMap, currentSavedPoint);
+            var blacklist = Compat.BuildRoomTypeBlacklist(previousEntry, nextPoints);
+            RoomType rolled = detached.Odds.UnknownMapPoint.Roll(blacklist, detached);
+            return IsCombatRoomType(rolled);
+        }
+        catch
+        {
+            // Conservatively treat an unresolved Unknown node at room entry as potentially combat
+            // so we never allow catch-up rewards to fire mid-combat and cause StateDivergence.
+            return true;
+        }
+    }
+
+    private static IReadOnlyCollection<MapPoint> BuildChildMapPoints(
+        SerializableActMap savedMap,
+        SerializableMapPoint currentSavedPoint)
+    {
+        if (currentSavedPoint.ChildCoords == null || currentSavedPoint.ChildCoords.Count == 0)
+            return Array.Empty<MapPoint>();
+
+        var result = new List<MapPoint>(currentSavedPoint.ChildCoords.Count);
+        foreach (var childCoord in currentSavedPoint.ChildCoords)
+        {
+            SerializableMapPoint? childSaved = null;
+            if (savedMap.BossPoint != null && savedMap.BossPoint.Coord.Equals(childCoord))
+                childSaved = savedMap.BossPoint;
+            else if (savedMap.SecondBossPoint != null && savedMap.SecondBossPoint.Coord.Equals(childCoord))
+                childSaved = savedMap.SecondBossPoint;
+            else
+                childSaved = savedMap.Points?.FirstOrDefault(p => p.Coord.Equals(childCoord));
+
+            if (childSaved != null)
+            {
+                var mp = new MapPoint(childSaved.Coord.col, childSaved.Coord.row)
+                {
+                    PointType = childSaved.PointType
+                };
+                result.Add(mp);
+            }
+        }
+        return result;
+    }
 
     internal static SerializableRun Prepare(SerializableRun checkpoint, ulong guestId) =>
         Prepare(checkpoint, [new GuestSpec(guestId, ModelDb.Character<Ironclad>())], null, null);

@@ -10,11 +10,14 @@ using MegaCrit.Sts2.Core.Entities.Ascension;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Runs.History;
 using MegaCrit.Sts2.Core.Saves;
 
 namespace MidRunJoin;
@@ -53,6 +56,19 @@ internal static class Compat
         AccessTools.Property(typeof(LoadRunLobby), "Players");
     private static readonly PropertyInfo? LobbyConnectedIdsProp =
         AccessTools.Property(typeof(LoadRunLobby), "ConnectedPlayerIds");
+
+    private static readonly MethodInfo? BuildRoomTypeBlacklistMethod =
+        AccessTools.Method(typeof(RunManager), "BuildRoomTypeBlacklist",
+            [typeof(MapPointHistoryEntry), typeof(IReadOnlyCollection<MapPoint>)]);
+
+    internal static HashSet<RoomType> BuildRoomTypeBlacklist(
+        MapPointHistoryEntry? previousEntry,
+        IReadOnlyCollection<MapPoint> nextPoints)
+    {
+        if (BuildRoomTypeBlacklistMethod?.Invoke(null, [previousEntry, nextPoints]) is HashSet<RoomType> blacklist)
+            return blacklist;
+        return new HashSet<RoomType>();
+    }
 
     internal static int GetLobbyPlayerCount(LoadRunLobby lobby)
     {

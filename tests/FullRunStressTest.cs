@@ -77,6 +77,7 @@ internal static class FullRunStressTest
     private static int _lastTurnPlayedKey = -1;
     private static int _cardsPlayedThisTurn;
     private static string _lastKilledCombatKey = "";
+    private static double _lastKillSentTime = -99;
     private static string _lastTreasureFloorKey = "";
     private static string _lastRestFloorKey = "";
     private static string _lastShopFloorKey = "";
@@ -253,7 +254,7 @@ internal static class FullRunStressTest
         _elapsedSeconds += delta;
 
         var rm = RunManager.Instance;
-        if (rm == null || !rm.IsInProgress)
+        if (rm == null || !rm.IsInProgress || rm.IsChangingRooms)
             return;
         var state = rm.DebugOnlyGetState();
         var me = state != null ? LocalContext.GetMe(state) : null;
@@ -449,9 +450,13 @@ internal static class FullRunStressTest
     {
         if (CombatManager.Instance.IsInProgress)
             return false;
+        if (RunManager.Instance.IsChangingRooms)
+            return false;
         if (NOverlayStack.Instance?.Peek() != null)
             return false;
         if (state.CurrentRoom == null || state.CurrentRoom.RoomType == RoomType.Boss || state.CurrentRoom.RoomType == RoomType.Map)
+            return false;
+        if (state.CurrentRoom is CombatRoom combatRoom && !combatRoom.IsPreFinished)
             return false;
 
         bool targetReached = _segment switch
@@ -663,18 +668,24 @@ internal static class FullRunStressTest
 
         // Host victory assist: play Turn 1 normally so real multiplayer combat actions & checksums are exercised,
         // then clear remaining enemies on Round >= 2 (or if anyone drops below 60% HP) to keep full-run time fast.
-        if (me.NetId == 1)
+        // Non-host peers hold off on enqueueing new cards once victory assist triggers so PlayCardAction never
+        // races with Host's DevConsole 'kill all' ending combat mid-flight across peers.
+        bool shouldAssist = cs.RoundNumber >= 2
+            || state.Players.Any(p => !p.Creature.IsAlive || p.Creature.CurrentHp * 100 <= p.Creature.MaxHp * 60);
+        if (shouldAssist)
         {
-            var combatKey = $"A{state.CurrentActIndex}_F{state.TotalFloor}_R{cs.RoundNumber}";
-            bool shouldAssist = cs.RoundNumber >= 2
-                || state.Players.Any(p => !p.Creature.IsAlive || p.Creature.CurrentHp * 100 <= p.Creature.MaxHp * 60);
-            if (shouldAssist && _lastKilledCombatKey != combatKey)
+            if (me.NetId == 1 && !RunManager.Instance.ActionExecutor.IsRunning && RunManager.Instance.ActionQueueSet.IsEmpty)
             {
-                _lastKilledCombatKey = combatKey;
-                Log.Info($"[MrjStress] VICTORY_ASSIST_KILL_ALL act={state.CurrentActIndex + 1} floor={state.TotalFloor} round={cs.RoundNumber}");
-                RunConsoleCommand("kill all");
-                return;
+                var combatKey = $"A{state.CurrentActIndex}_F{state.TotalFloor}_R{cs.RoundNumber}";
+                if (_lastKilledCombatKey != combatKey || _elapsedSeconds - _lastKillSentTime >= 2.5)
+                {
+                    _lastKilledCombatKey = combatKey;
+                    _lastKillSentTime = _elapsedSeconds;
+                    Log.Info($"[MrjStress] VICTORY_ASSIST_KILL_ALL act={state.CurrentActIndex + 1} floor={state.TotalFloor} round={cs.RoundNumber}");
+                    RunConsoleCommand("kill all");
+                }
             }
+            return;
         }
 
         int turnKey = state.TotalFloor * 1000 + cs.RoundNumber;
@@ -714,6 +725,8 @@ internal static class FullRunStressTest
     {
         if (NMapScreen.Instance?.IsOpen == true && state.CurrentRoom?.IsVictoryRoom != true)
             return false;
+        if (NEventRoom.Instance == null)
+            return true;
         var evSync = RunManager.Instance.EventSynchronizer;
         EventModel? ev;
         try { ev = evSync.GetLocalEvent(); } catch { return false; }
@@ -731,7 +744,7 @@ internal static class FullRunStressTest
         }
         if (unlocked.Count == 0) return false;
 
-        int choiceKey = state.TotalFloor * 100 + options.Count;
+        int choiceKey = HashCode.Combine(state.TotalFloor, options.Count, options[0].TextKey);
         if (_eventChoiceCooldownKey == choiceKey && _elapsedSeconds - _lastProgressTime < 3)
             return true;
 

@@ -30,6 +30,8 @@ public sealed class AncientRelicChoiceReward : Reward
     public IReadOnlyList<RelicModel> Candidates => _candidates;
     public RelicModel? ClaimedRelic { get; private set; }
 
+    internal void SetSafeSyncClaimedRelic(RelicModel? relic) => ClaimedRelic = relic;
+
     protected override RewardType RewardType => RewardType.Relic;
     public override int RewardsSetIndex => 3;
     public override bool IsPopulated => _candidates.Count > 0;

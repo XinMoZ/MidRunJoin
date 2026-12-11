@@ -63,8 +63,54 @@ internal static class MissingModWarning
 
     internal static bool HasMidRunJoinMod(PeerVersionInfo versionInfo)
     {
-        return ContainsCompatibleMidRunJoin(versionInfo.otherMods) ||
-               ContainsCompatibleMidRunJoin(versionInfo.gameplayAffectingMods);
+        return TryGetMidRunJoinVersionStatus(versionInfo, out _, out bool isCompatible) && isCompatible;
+    }
+
+    internal static bool TryGetMidRunJoinVersionStatus(
+        PeerVersionInfo versionInfo,
+        out string statusLabel,
+        out bool isCompatible)
+    {
+        if (TryFindMidRunJoinVersion(versionInfo.otherMods, out var v1, out bool found1) && found1)
+        {
+            isCompatible = v1 == null || v1 >= MinCompatibleCatchUpVersion;
+            statusLabel = v1 != null
+                ? (isCompatible ? v1.ToString() : $"Incompatible({v1})")
+                : "Present(unversioned)";
+            return true;
+        }
+
+        if (TryFindMidRunJoinVersion(versionInfo.gameplayAffectingMods, out var v2, out bool found2) && found2)
+        {
+            isCompatible = v2 == null || v2 >= MinCompatibleCatchUpVersion;
+            statusLabel = v2 != null
+                ? (isCompatible ? v2.ToString() : $"Incompatible({v2})")
+                : "Present(unversioned)";
+            return true;
+        }
+
+        statusLabel = "Missing";
+        isCompatible = false;
+        return false;
+    }
+
+    private static bool TryFindMidRunJoinVersion(IEnumerable<string>? modNames, out Version? version, out bool found)
+    {
+        version = null;
+        found = false;
+        if (modNames == null)
+            return false;
+
+        foreach (string raw in modNames)
+        {
+            if (TryMatchMidRunJoinEntry(raw, out var parsed))
+            {
+                version = parsed;
+                found = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -449,9 +495,22 @@ internal static class MissingModWarning
     {
         if (!JoinLobby.TryGetExpandedSession(lobby.Run, out var session))
             return false;
-        if (!versionInfo.HasValue || HasMidRunJoinMod(versionInfo.Value))
+        if (!versionInfo.HasValue)
+        {
+            session.PeerModStatus[senderId] = "Unknown(no versionInfo)";
             return false;
+        }
 
+        TryGetMidRunJoinVersionStatus(versionInfo.Value, out string statusLabel, out bool isCompatible);
+        session.PeerModStatus[senderId] = statusLabel;
+
+        if (isCompatible)
+        {
+            session.MissingModAllPeerIds.Remove(senderId);
+            return false;
+        }
+
+        session.MissingModAllPeerIds.Add(senderId);
         session.HasAnyMissingModPeer = true;
 
         // Clear catch-up marker for this unmodded peer (if they were a guest) and downgrade
@@ -463,7 +522,7 @@ internal static class MissingModWarning
         // trigger Safe-Sync without popping up a warning modal.
         if (!session.GuestIdSet.Contains(senderId))
         {
-            Log.Info($"[MidRunJoin] Existing teammate {senderId} does not have MidRunJoin installed; silently switched catch-up to safe-sync without warning popup.");
+            Log.Info($"[MidRunJoin] Existing teammate {senderId} does not have compatible MidRunJoin ({statusLabel}); silently switched catch-up to safe-sync without warning popup.");
             return false;
         }
 
@@ -544,11 +603,41 @@ internal static class MissingModWarning
     [HarmonyPrefix, HarmonyPatch(typeof(LoadRunLobby), "BeginRunLocally")]
     private static void RecordLobbyModStateBeforeBegin(LoadRunLobby __instance)
     {
-        bool allModded = __instance.Players.All(p => p.isModded);
-        if (JoinLobby.TryGetExpandedSession(__instance.Run, out var session) && session.HasAnyMissingModPeer)
-            allModded = false;
-        CatchUpCoordinator.LastLobbyAllPeersModded = allModded;
-        Log.Info($"[MidRunJoin] LoadRunLobby.BeginRunLocally: allPeersModded={allModded} (players={__instance.Players.Count}).");
+        bool allLobbyPeersHaveAnyMod = __instance.Players.All(p => p.isModded);
+        bool allJoiningGuestsCompatible = true;
+        bool allPeersHaveMidRunJoin = allLobbyPeersHaveAnyMod;
+
+        if (JoinLobby.TryGetExpandedSession(__instance.Run, out var session))
+        {
+            allJoiningGuestsCompatible = session.AllJoiningGuestsCompatible;
+            allPeersHaveMidRunJoin = allLobbyPeersHaveAnyMod && session.AllPeersHaveMidRunJoin;
+
+            var hostId = __instance.NetService.NetId;
+            var lines = new List<string> { "[MidRunJoin] Peer compatibility:" };
+            for (int i = 0; i < __instance.Run.Players.Count; i++)
+            {
+                ulong pid = __instance.Run.Players[i].NetId;
+                var lobbyPlayer = __instance.Players.FirstOrDefault(p => p.id == pid);
+                string role = pid == hostId ? "Host" : session.GetPeerRole(pid).ToString();
+                string ver = pid == hostId
+                    ? (typeof(Entry).Assembly.GetName().Version?.ToString(3) ?? "Host")
+                    : (session.PeerModStatus.TryGetValue(pid, out var status) ? status : (lobbyPlayer.isModded ? "Unknown(modded)" : "Missing(unmodded)"));
+                lines.Add($"  Slot={i}, PeerId={pid}, Role={role}, Version={ver}, isModded={lobbyPlayer.isModded}");
+            }
+            Log.Info(string.Join("\n", lines));
+        }
+
+        bool allPeersSupportFullCatchUp = allLobbyPeersHaveAnyMod && allPeersHaveMidRunJoin;
+        CatchUpCoordinator.LastLobbyAllJoiningGuestsCompatible = allJoiningGuestsCompatible;
+        CatchUpCoordinator.LastLobbyAllPeersHaveMidRunJoin = allPeersHaveMidRunJoin;
+        CatchUpCoordinator.LastLobbyAllPeersSupportFullCatchUp = allPeersSupportFullCatchUp;
+
+        Log.Info(
+            $"[MidRunJoin] LoadRunLobby.BeginRunLocally: " +
+            $"AllJoiningGuestsCompatible={allJoiningGuestsCompatible}, " +
+            $"AllPeersHaveMidRunJoin={allPeersHaveMidRunJoin}, " +
+            $"AllPeersSupportFullCatchUp={allPeersSupportFullCatchUp}, " +
+            $"AllLobbyPeersIsModded={allLobbyPeersHaveAnyMod} (players={__instance.Players.Count}).");
     }
 
     internal static void DowngradeRunMarkersForUnmoddedPeer(SerializableRun run, ulong unmoddedPeerId)

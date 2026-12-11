@@ -51,6 +51,8 @@ internal static class E2ETest
 
     // Phase 2 state (2P -> 4P multi-guest + CallingBell catch-up rewards + 4P combat + rewards + 3rd room)
     private static bool _guestBellRewardsHandled;
+    private static bool _guestBellRewardsDone;
+    private static bool _safeSyncMode;
     private static bool _scalingChecked;
     private static int _turn1CardsPlayed;
     private static bool _turn1Ended;
@@ -92,7 +94,7 @@ internal static class E2ETest
     [HarmonyPrefix, HarmonyPriority(Priority.First), HarmonyPatch(typeof(NMultiplayerSubmenu), nameof(NMultiplayerSubmenu.StartHost))]
     private static bool InterceptHostLoadForDialog(NMultiplayerSubmenu __instance, SerializableRun run, ref bool __state)
     {
-        if ((_phase != "phase2" && _phase != "cancel2p" && _phase != "phase3" && _phase != "lategame_p2") || _hostDialogHandled)
+        if ((_phase != "phase2" && _phase != "cancel2p" && _phase != "phase3" && _phase != "lategame_p2" && _phase != "safesync_p2") || _hostDialogHandled)
             return true;
         if (!CommandLineHelper.TryGetValue("fastmp", out var mode) || mode != "load")
             return true;
@@ -151,6 +153,13 @@ internal static class E2ETest
 
             picker.Selected = idx3;
             input.Text = "3";
+            if (_phase == "safesync_p2")
+            {
+                Log.Info($"[MidRunJoinE2E] SafeSync host submitting single guest 3={characters[idx3].Id.Entry} (2P -> 3P)");
+                confirmBtn.EmitSignal(BaseButton.SignalName.Pressed);
+                Require(!dialog.Visible, "SafeSync host dialog remained visible after Confirm");
+                return;
+            }
             addButton.EmitSignal(BaseButton.SignalName.Pressed);
 
             picker.Selected = idx4;
@@ -177,6 +186,7 @@ internal static class E2ETest
         _lobbyReadySent = true;
         SaveManager.Instance.MarkFtueAsComplete("accept_tutorials_ftue");
         SaveManager.Instance.MarkFtueAsComplete("combat_reward_ftue");
+        SaveManager.Instance.MarkFtueAsComplete("combat_rules_ftue");
         SaveManager.Instance.MarkFtueAsComplete("map_select_ftue");
         Log.Info($"[MidRunJoinE2E] {_phase} CharSelect ready-up (players={lobby.Players.Count})");
         lobby.SetReady(true);
@@ -194,6 +204,7 @@ internal static class E2ETest
             "phase2" => 4,
             "lategame_p2" => 4,
             "phase3" => 3,
+            "safesync_p2" => 3,
             _ => 0
         };
         if (expectedPlayers == 0 || ____runLobby is not { } lobby || lobby.Players.Count < expectedPlayers)
@@ -201,6 +212,7 @@ internal static class E2ETest
         _lobbyReadySent = true;
         SaveManager.Instance.MarkFtueAsComplete("accept_tutorials_ftue");
         SaveManager.Instance.MarkFtueAsComplete("combat_reward_ftue");
+        SaveManager.Instance.MarkFtueAsComplete("combat_rules_ftue");
         SaveManager.Instance.MarkFtueAsComplete("map_select_ftue");
         Log.Info($"[MidRunJoinE2E] {_phase} LoadLobby ready-up (players={lobby.Players.Count}, runPlayers={lobby.Run.Players.Count})");
         lobby.SetReady(true);
@@ -236,6 +248,12 @@ internal static class E2ETest
                     break;
                 case "phase2":
                     _lateGameMode = false;
+                    _safeSyncMode = false;
+                    TickPhase2(__instance, state, me);
+                    break;
+                case "safesync_p2":
+                    _lateGameMode = false;
+                    _safeSyncMode = true;
                     TickPhase2(__instance, state, me);
                     break;
                 case "lategame_p1":
@@ -243,6 +261,7 @@ internal static class E2ETest
                     break;
                 case "lategame_p2":
                     _lateGameMode = true;
+                    _safeSyncMode = false;
                     TickPhase2(__instance, state, me);
                     break;
                 case "phase3":
@@ -386,9 +405,15 @@ internal static class E2ETest
             if (state.CurrentRoom is CombatRoom && !IsLocalPlayPhase(me))
                 return;
 
-            Require(state.Players.Count == 4, $"Next room expected 4 players, got {state.Players.Count}");
+            int expectedPlayers = _safeSyncMode ? 3 : 4;
+            Require(state.Players.Count == expectedPlayers, $"Next room expected {expectedPlayers} players, got {state.Players.Count}");
             if (me.NetId == 3 || me.NetId == 4)
                 Require(_guestBellRewardsHandled, $"Guest peer {me.NetId} never received CallingBell catch-up rewards!");
+            if (_safeSyncMode)
+            {
+                var g3 = state.Players.First(p => p.NetId == 3);
+                Log.Info($"[MidRunJoinE2E] GUEST3_STATE peer={me.NetId} gold={g3.Gold} deck={g3.Deck.Cards.Count} relics={g3.Relics.Count} potions={g3.Potions.Count()}");
+            }
             if (me.NetId == 1)
             {
                 var saved = SaveManager.Instance.LoadAndCanonicalizeMultiplayerRunSave(1);
@@ -397,8 +422,8 @@ internal static class E2ETest
                     _cooldown = 0.4;
                     return;
                 }
-                Require(saved.SaveData.Players.Count == 4, $"Expected 4 players in Phase2 save, got {saved.SaveData.Players.Count}");
-                Log.Info($"[MidRunJoinE2E] SAVE4P_OK peer=1 players=4 visited={saved.SaveData.VisitedMapCoords.Count} room={state.CurrentRoom.RoomType}");
+                Require(saved.SaveData.Players.Count == expectedPlayers, $"Expected {expectedPlayers} players in Phase2 save, got {saved.SaveData.Players.Count}");
+                Log.Info($"[MidRunJoinE2E] SAVE{expectedPlayers}P_OK peer=1 players={expectedPlayers} visited={saved.SaveData.VisitedMapCoords.Count} room={state.CurrentRoom.RoomType}");
             }
             Log.Info($"[MidRunJoinE2E] ROOM_NEXT_ENTERED peer={me.NetId} visited={state.VisitedMapCoords.Count} room={state.CurrentRoom.RoomType}");
             Log.Info($"[MidRunJoinE2E] PHASE2_PASS peer={me.NetId} turn1CardsPlayed={_turn1CardsPlayed}");
@@ -422,7 +447,7 @@ internal static class E2ETest
                 }
                 if (!_phase2CombatEntered && !_phase2PreFinishedProceedSent)
                 {
-                    if (me.NetId > 2 && !_guestBellRewardsHandled)
+                    if (me.NetId > 2 && !_guestBellRewardsDone)
                         return;
                     _phase2PreFinishedProceedSent = true;
                     SaveManager.Instance.MarkFtueAsComplete("combat_reward_ftue");
@@ -452,7 +477,7 @@ internal static class E2ETest
         if (!_scalingChecked)
         {
             _scalingChecked = true;
-            Verify4PlayerScaling(state, cs, me);
+            VerifyExpandedScaling(state, cs, me, _safeSyncMode ? 3 : 4);
         }
 
         if (cs.RoundNumber == 1 && !_turn1Ended)
@@ -539,13 +564,56 @@ internal static class E2ETest
         {
             int beforeGold = me.Gold;
             int beforeRelics = me.Relics.Count;
+            int beforeDeck = me.Deck.Cards.Count;
             var goldReward = rewardsSet.Rewards.OfType<GoldReward>().FirstOrDefault();
             Require(goldReward != null, $"Guest {me.NetId} CallingBell rewards missing GoldReward");
             await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(goldReward!);
             Require(me.Gold > beforeGold, $"Guest {me.NetId} gold did not increase after claiming GoldReward ({beforeGold} -> {me.Gold})");
 
             int relicsClaimed = 0;
-            if (_lateGameMode)
+            int cardsClaimed = 0;
+            if (_safeSyncMode)
+            {
+                // Claim a CardReward through the real NCardRewardSelectionScreen -> SafeSyncRewardRunner -> RewardSynchronizer path!
+                var cardReward = rewardsSet.Rewards.OfType<CardReward>().FirstOrDefault();
+                if (cardReward != null)
+                {
+                    var cardTask = RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(cardReward);
+                    // Drive the opened NCardRewardSelectionScreen by resolving its _completionSource to index 0
+                    for (int attempt = 0; attempt < 40 && !cardTask.IsCompleted; attempt++)
+                    {
+                        await Task.Delay(50);
+                        if (NOverlayStack.Instance?.Peek() is { } top && top.GetType().Name == "NCardRewardSelectionScreen")
+                        {
+                            var tcs = AccessTools.Field(top.GetType(), "_completionSource")?.GetValue(top) as TaskCompletionSource<int?>;
+                            if (tcs != null && !tcs.Task.IsCompleted)
+                            {
+                                tcs.TrySetResult(0);
+                                break;
+                            }
+                        }
+                    }
+                    bool cardOk = await cardTask;
+                    Require(cardOk && me.Deck.Cards.Count > beforeDeck,
+                        $"SafeSync guest {me.NetId} card claim failed (ok={cardOk}, deck {beforeDeck} -> {me.Deck.Cards.Count})");
+                    cardsClaimed = me.Deck.Cards.Count - beforeDeck;
+                }
+
+                // Claim a PotionReward if present
+                var potionReward = rewardsSet.Rewards.OfType<PotionReward>().FirstOrDefault();
+                if (potionReward != null)
+                    await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(potionReward);
+
+                // Claim a RelicReward if present (non-interactive preferred)
+                var safeRelic = rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault(r => r.Relic != null && !r.Relic.HasUponPickupEffect)
+                    ?? rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault();
+                if (safeRelic != null)
+                {
+                    await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(safeRelic);
+                    relicsClaimed = me.Relics.Count - beforeRelics;
+                }
+            }
+            else if (_lateGameMode)
             {
                 int relicCount = rewardsSet.Rewards.OfType<RelicReward>().Count();
                 int upgradeCount = rewardsSet.Rewards.Count(r => r.GetType().Name.Contains("CardUpgradeReward", StringComparison.Ordinal));
@@ -571,7 +639,8 @@ internal static class E2ETest
             RunManager.Instance.RewardsSetSynchronizer.SkipLocalRewardsSet();
             if (GodotObject.IsInstanceValid(screen) && NOverlayStack.Instance?.Peek() == screen)
                 NOverlayStack.Instance.Remove(screen);
-            Log.Info($"[MidRunJoinE2E] CATCHUP_BELL_REWARDS_OK peer={me.NetId} totalRewards={rewardsSet.Rewards.Count} goldGained={me.Gold - beforeGold} relicsClaimed={relicsClaimed}");
+            _guestBellRewardsDone = true;
+            Log.Info($"[MidRunJoinE2E] CATCHUP_BELL_REWARDS_OK peer={me.NetId} totalRewards={rewardsSet.Rewards.Count} goldGained={me.Gold - beforeGold} cardsClaimed={cardsClaimed} relicsClaimed={relicsClaimed}");
         }
         catch (Exception ex)
         {
@@ -849,26 +918,28 @@ internal static class E2ETest
         _cooldown = 1.0;
     }
 
-    private static void Verify4PlayerScaling(RunState state, CombatState cs, Player me)
+    private static void VerifyExpandedScaling(RunState state, CombatState cs, Player me, int expectedPlayers)
     {
-        Require(state.Players.Count == 4, $"Expected 4 RunState players, got {state.Players.Count}");
-        Require(state.Players.Select(p => p.NetId).SequenceEqual(new ulong[] { 1, 2, 3, 4 }), "Unexpected 4P NetIds");
+        Require(state.Players.Count == expectedPlayers, $"Expected {expectedPlayers} RunState players, got {state.Players.Count}");
+        var expectedIds = expectedPlayers == 3 ? new ulong[] { 1, 2, 3 } : new ulong[] { 1, 2, 3, 4 };
+        Require(state.Players.Select(p => p.NetId).SequenceEqual(expectedIds), $"Unexpected {expectedPlayers}P NetIds");
         Require(state.Players[2].Character.Id.Entry.Equals(_guest3Char, StringComparison.OrdinalIgnoreCase), "Guest 3 char mismatch");
-        Require(state.Players[3].Character.Id.Entry.Equals(_guest4Char, StringComparison.OrdinalIgnoreCase), "Guest 4 char mismatch");
-        Require(cs.Players.Count == 4, $"Expected 4 CombatState players, got {cs.Players.Count}");
-        decimal? actualBlockMult = TryVerifyMultiplayerBlockScaling(state, cs, expectedPlayers: 4);
+        if (expectedPlayers == 4)
+            Require(state.Players[3].Character.Id.Entry.Equals(_guest4Char, StringComparison.OrdinalIgnoreCase), "Guest 4 char mismatch");
+        Require(cs.Players.Count == expectedPlayers, $"Expected {expectedPlayers} CombatState players, got {cs.Players.Count}");
+        decimal? actualBlockMult = TryVerifyMultiplayerBlockScaling(state, cs, expectedPlayers);
 
         foreach (var enemy in cs.Enemies)
         {
             int baseHp = enemy.MonsterMaxHpBeforeModification ?? 0;
             Require(baseHp > 0, $"Enemy {enemy.Name} invalid baseHp={baseHp}");
-            int expected4P = (int)Creature.ScaleHpForMultiplayer(baseHp, cs.Encounter, 4, state.CurrentActIndex);
+            int expectedScaled = (int)Creature.ScaleHpForMultiplayer(baseHp, cs.Encounter, expectedPlayers, state.CurrentActIndex);
             int expected2P = (int)Creature.ScaleHpForMultiplayer(baseHp, cs.Encounter, 2, state.CurrentActIndex);
-            Require(enemy.MaxHp == expected4P,
-                $"Enemy {enemy.Name} MaxHp={enemy.MaxHp} != expected 4P HP {expected4P} (base={baseHp}, 2P={expected2P})");
-            Log.Info($"[MidRunJoinE2E] ENEMY_SCALING peer={me.NetId} enemy={enemy.Name} baseHp={baseHp} maxHp={enemy.MaxHp} expected4P={expected4P} blockMult={actualBlockMult?.ToString() ?? "n/a"}");
+            Require(enemy.MaxHp == expectedScaled,
+                $"Enemy {enemy.Name} MaxHp={enemy.MaxHp} != expected {expectedPlayers}P HP {expectedScaled} (base={baseHp}, 2P={expected2P})");
+            Log.Info($"[MidRunJoinE2E] ENEMY_SCALING peer={me.NetId} enemy={enemy.Name} baseHp={baseHp} maxHp={enemy.MaxHp} expected{expectedPlayers}P={expectedScaled} blockMult={actualBlockMult?.ToString() ?? "n/a"}");
         }
-        Log.Info($"[MidRunJoinE2E] SCALING_OK peer={me.NetId} players=4 guests=[{_guest3Char},{_guest4Char}] blockMult={actualBlockMult?.ToString() ?? "n/a"}");
+        Log.Info($"[MidRunJoinE2E] SCALING_OK peer={me.NetId} players={expectedPlayers} blockMult={actualBlockMult?.ToString() ?? "n/a"}");
     }
 
     private static decimal? TryVerifyMultiplayerBlockScaling(RunState state, CombatState cs, int expectedPlayers)

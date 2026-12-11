@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Remove="UnitTests/**/*.cs" />
     <Compile Remove="compat/**/*.cs" />
+    <Compile Remove="UnmoddedPeerBot/**/*.cs" />
     <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
     <Reference Include="0Harmony" HintPath="$(GameData)/0Harmony.dll" Private="false" />
     <Reference Include="GodotSharp" HintPath="$(GameData)/GodotSharp.dll" Private="false" />

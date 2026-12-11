@@ -35,7 +35,20 @@ internal static class JoinLobby
         public string FlowId { get; }
         public Dictionary<ulong, MissingModPeerInfo> MissingModPeers { get; } = new();
         public HashSet<ulong> AcknowledgedMissingModIds { get; } = new();
-        public bool HasAnyMissingModPeer { get; set; }
+        public Dictionary<ulong, string> PeerModStatus { get; } = new();
+        public HashSet<ulong> MissingModAllPeerIds { get; } = new();
+        public bool HasAnyMissingModPeer
+        {
+            get => MissingModAllPeerIds.Count > 0 || _legacyHasAnyMissingModPeer;
+            set => _legacyHasAnyMissingModPeer = value;
+        }
+        private bool _legacyHasAnyMissingModPeer;
+
+        public bool AllJoiningGuestsCompatible =>
+            MissingModPeers.Count == 0;
+
+        public bool AllPeersHaveMidRunJoin =>
+            !HasAnyMissingModPeer;
 
         public ExpandedSession(ulong[] guestIds, HashSet<ulong> restoredGuestIds, string flowId)
         {

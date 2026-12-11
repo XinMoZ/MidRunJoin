@@ -834,6 +834,26 @@ public static class FixtureTest
         }
         Require(checkedSafeRelics >= 12, $"Expected >= 12 safe-sync RelicRewards for pool check, got {checkedSafeRelics}");
 
+        // Verify SafeSyncRewardRunner isolation: never registers with RewardsSetSynchronizer and tracks active rewards cleanly
+        var safeRunnerType = typeof(MidRunJoin.Entry).Assembly.GetType("MidRunJoin.CatchUp.SafeSyncRewardRunner")!;
+        var isSafeSyncRewardMethod = AccessTools.Method(safeRunnerType, "IsSafeSyncReward")!;
+        var clearAllActiveMethod = AccessTools.Method(safeRunnerType, "ClearAllActive")!;
+        clearAllActiveMethod.Invoke(null, null);
+        Require(!(bool)isSafeSyncRewardMethod.Invoke(null, [safeRewards[0]])!,
+            "Unregistered reward must not be marked active in SafeSyncRewardRunner");
+
+        // Verify 3-flag mod status split (TryGetMidRunJoinVersionStatus)
+        var tryGetStatusMethod = AccessTools.Method(missingModType, "TryGetMidRunJoinVersionStatus")!;
+        object?[] statusArgs1 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["OtherMod-1.0.0", "MidRunJoin-0.5.3"] }, null, null];
+        Require((bool)tryGetStatusMethod.Invoke(null, statusArgs1)! && (bool)statusArgs1[2]! && (string)statusArgs1[1]! == "0.5.3",
+            $"Expected compatible status '0.5.3', got '{statusArgs1[1]}' compat={statusArgs1[2]}");
+        object?[] statusArgs2 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["MidRunJoin-0.4.0"] }, null, null];
+        Require((bool)tryGetStatusMethod.Invoke(null, statusArgs2)! && !(bool)statusArgs2[2]! && ((string)statusArgs2[1]!).Contains("Incompatible"),
+            $"Expected Incompatible(0.4.0), got '{statusArgs2[1]}' compat={statusArgs2[2]}");
+        object?[] statusArgs3 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["QuickSL-1.2.0"] }, null, null];
+        Require(!(bool)tryGetStatusMethod.Invoke(null, statusArgs3)! && !(bool)statusArgs3[2]! && (string)statusArgs3[1]! == "Missing",
+            $"Expected Missing status for other-modded peer, got '{statusArgs3[1]}' compat={statusArgs3[2]}");
+
         // Verify Host Missing-Mod Warning Modal UI (vertical list of multiple missing-mod players + 2 buttons)
         var showOrRefresh = AccessTools.Method(missingModType, "ShowOrRefresh")!;
         var getIgnoreBtnText = AccessTools.Method(missingModType, "GetIgnoreButtonText")!;

@@ -768,24 +768,28 @@ public static class FixtureTest
         var containsMidRunJoin = AccessTools.Method(missingModType, "ContainsMidRunJoin")!;
         var hasMidRunJoinMod = AccessTools.Method(missingModType, "HasMidRunJoinMod")!;
 
-        // Exact match & compatible versions (0.5.0 / 0.5.1 / 0.5.2 / 0.6.0 / bare id / prerelease)
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0", "MidRunJoin-0.5.2" }])!,
-            "Must detect MidRunJoin-0.5.2 in mod list");
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "midrunjoin-0.5.0" }])!,
-            "Must accept compatible older version 0.5.0 (unchanged catch-up protocol)");
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.1" }])!,
-            "Must accept compatible version 0.5.1");
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.2-beta+abc" }])!,
+        // Exact match & compatible versions (>= 0.5.6 / 0.6.0 / bare id / prerelease)
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0", "MidRunJoin-0.5.6" }])!,
+            "Must detect MidRunJoin-0.5.6 in mod list");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "midrunjoin-0.5.6" }])!,
+            "Must accept case-insensitive MidRunJoin-0.5.6");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.6.0" }])!,
+            "Must accept newer version 0.6.0");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.6-beta+abc" }])!,
             "Must accept prerelease/build metadata suffix");
         Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin" }])!,
             "Must accept bare MidRunJoin id");
 
-        // Incompatible old version (< 0.5.0) must NOT pass
+        // Incompatible older versions (< 0.5.6) must NOT pass for newly joining guests
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.5" }])!,
+            "Older version 0.5.5 must be flagged for newly joining guests");
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.3" }])!,
+            "Older version 0.5.3 must be flagged for newly joining guests");
         Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.4.0" }])!,
             "Incompatible old version 0.4.0 must be flagged");
 
         // No false positives on similarly named mods!
-        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoinSmoke-1.0.0", "MidRunJoinHelper-0.5.2", "NotMidRunJoin-0.5.2", "MidRunJoin_Patch-1.0.0" }])!,
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoinSmoke-1.0.0", "MidRunJoinHelper-0.5.6", "NotMidRunJoin-0.5.6", "MidRunJoin_Patch-1.0.0" }])!,
             "Similarly named mods must NOT false-positive as MidRunJoin");
         Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0" }])!,
             "Must return false when MidRunJoin is absent");
@@ -793,7 +797,7 @@ public static class FixtureTest
         // Complex shuffled mod lists across PeerVersionInfo.Serialize -> PacketReader -> TryDeserialize roundtrip
         var complexInfo = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
         complexInfo.gameplayAffectingMods = [.. Enumerable.Range(1, 15).Select(i => $"GameplayMod_{i:D2}-1.{i}.0")];
-        complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "MidRunJoin-0.5.0", "BetaAudio-3.4.5"];
+        complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "MidRunJoin-0.5.6", "BetaAudio-3.4.5"];
         var pvWriter = new PacketWriter();
         complexInfo.Serialize(pvWriter);
         var pvReader = new PacketReader();
@@ -801,7 +805,7 @@ public static class FixtureTest
         var roundtrippedInfo = new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo();
         Require(roundtrippedInfo.TryDeserialize(pvReader), "PeerVersionInfo roundtrip failed");
         Require((bool)hasMidRunJoinMod.Invoke(null, [roundtrippedInfo])!,
-            "PeerVersionInfo roundtrip with complex shuffled mod list + MidRunJoin-0.5.0 must be detected");
+            "PeerVersionInfo roundtrip with complex shuffled mod list + MidRunJoin-0.5.6 must be detected");
 
         // Same complex list WITHOUT MidRunJoin (only decoy MidRunJoinSmoke) must return false after roundtrip
         complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "BetaAudio-3.4.5"];
@@ -850,18 +854,118 @@ public static class FixtureTest
             }
         }
 
-        // Verify BuildSafeSyncRewards skips CardUpgradeReward and does NOT mutate guest.PlayerRng.Rewards
-        var safeState = RunState.FromSerializable(backfillCheck);
+        // Verify Candidate.Prepare always encodes Safe-Sync markers (244/252) so SL never falls back to Full mode
+        var safeMarkerCand = (SerializableRun)prepare4.Invoke(null, [backfillCheck, (IReadOnlyList<GuestSpec>)[new GuestSpec(4, ModelDb.Character<Silent>())], null, HistoryBellCatchUpFlow.FlowId])!;
+        var safeMarkerP4 = safeMarkerCand.Players.First(p => p.NetId == 4);
+        Require(safeMarkerP4.Relics[0].FloorAddedToDeck == 244,
+            $"Candidate.Prepare must always encode Safe-Sync fresh marker 244, got {safeMarkerP4.Relics[0].FloorAddedToDeck}");
+
+        // Verify deterministic seed + guestId random character resolution (order-independent across mod lists)
+        var resolveRandomChar = AccessTools.Method(candidateType, "ResolveRandomCharacter")!;
+        var allCharsArr = ModelDb.AllCharacters.ToArray();
+        var reversedCharsArr = allCharsArr.Reverse().ToArray();
+        var rcA1 = (CharacterModel)resolveRandomChar.Invoke(null, ["SEED_ALPHA", 76561198000000123UL, (IReadOnlyList<CharacterModel>)allCharsArr])!;
+        var rcA2 = (CharacterModel)resolveRandomChar.Invoke(null, ["SEED_ALPHA", 76561198000000123UL, (IReadOnlyList<CharacterModel>)reversedCharsArr])!;
+        Require(rcA1.Id == rcA2.Id, "ResolveRandomCharacter must be strictly deterministic for same (seed, guestId) regardless of list order");
+        var distinctRandomChars = new HashSet<ModelId>();
+        for (ulong gid = 1; gid <= 20; gid++)
+            distinctRandomChars.Add(((CharacterModel)resolveRandomChar.Invoke(null, ["SEED_ALPHA", gid, (IReadOnlyList<CharacterModel>)allCharsArr])!).Id);
+        Require(distinctRandomChars.Count >= 2, "ResolveRandomCharacter should vary across different guestIds");
+
+        // Verify BuildSafeSyncRewards skips CardUpgradeReward, does NOT mutate guest.PlayerRng / PlayerOdds
+        // EVEN AFTER RewardsSet.GenerateWithoutOffering() populates CardRewards, and is 100% SL seed-deterministic!
+        var slRichRun = CloneRun(backfillCheck);
+        var slTmpState = RunState.FromSerializable(CloneRun(backfillCheck));
+        MapPointHistoryEntry MakeSlEntry(MapPointType mpt, RoomType rt, ModelId? modelId = null)
+        {
+            var e = new MapPointHistoryEntry(mpt, slTmpState);
+            e.Rooms.Add(new MapPointRoomHistoryEntry { RoomType = rt, ModelId = modelId });
+            return e;
+        }
+        slRichRun.MapPointHistory[0].Add(MakeSlEntry(MapPointType.Ancient, RoomType.Event, ModelDb.Event<Neow>().Id));
+        slRichRun.MapPointHistory[0].Add(MakeSlEntry(MapPointType.Elite, RoomType.Elite));
+        slRichRun.MapPointHistory[0].Add(MakeSlEntry(MapPointType.Treasure, RoomType.Treasure));
+        slRichRun.MapPointHistory[0].Add(MakeSlEntry(MapPointType.Monster, RoomType.Monster));
+        slRichRun.MapPointHistory[0].Add(MakeSlEntry(MapPointType.RestSite, RoomType.RestSite));
+        slRichRun.MapPointHistory[0].Add(MakeSlEntry(MapPointType.RestSite, RoomType.RestSite));
+
+        var safeState = RunState.FromSerializable(CloneRun(slRichRun));
         var safeGuest = safeState.Players.First(p => p.NetId == 3);
         var rngTypeInfo = JsonSerializationUtility.GetTypeInfo<SerializablePlayerRngSet>();
         string rngBeforeJson = System.Text.Json.JsonSerializer.Serialize(safeGuest.PlayerRng.ToSerializable(), rngTypeInfo);
+        float oddsBefore = safeGuest.PlayerOdds.CardRarity.CurrentValue;
         var safeRewards = ((HistoryBellCatchUpFlow)CatchUpRegistry.Default).BuildSafeSyncRewards(safeState, safeGuest, isRestored: false);
+        var safeSet1 = new RewardsSet(safeGuest);
+        safeSet1.WithCustomRewards(safeRewards);
+        safeSet1.GenerateWithoutOffering().GetAwaiter().GetResult();
         string rngAfterJson = System.Text.Json.JsonSerializer.Serialize(safeGuest.PlayerRng.ToSerializable(), rngTypeInfo);
+        float oddsAfter = safeGuest.PlayerOdds.CardRarity.CurrentValue;
         Require(safeRewards.Count > 0, "BuildSafeSyncRewards must produce rewards for visited rooms");
         Require(!safeRewards.Any(r => r.GetType().Name.Contains("CardUpgradeReward", StringComparison.Ordinal)),
             "BuildSafeSyncRewards must skip CardUpgradeReward (PlayerChoiceSynchronizer)");
         Require(rngBeforeJson == rngAfterJson,
-            "BuildSafeSyncRewards must not mutate guest.PlayerRng");
+            "BuildSafeSyncRewards + GenerateWithoutOffering (including CardRewards) must NOT mutate guest.PlayerRng");
+        Require(Math.Abs(oddsBefore - oddsAfter) < 0.0001f,
+            $"BuildSafeSyncRewards + GenerateWithoutOffering must NOT mutate guest.PlayerOdds.CardRarity ({oddsBefore} -> {oddsAfter})");
+
+        // Simulate SL reload where live PlayerRng / PlayerOdds / RelicGrabBag have ALREADY been mutated
+        // (e.g. PreFinishedRoom rewards ran first): BuildSafeSyncRewards MUST still produce 100% identical rewards!
+        var slState2 = RunState.FromSerializable(CloneRun(slRichRun));
+        var slGuest2 = slState2.Players.First(p => p.NetId == 3);
+        for (int adv = 0; adv < 17; adv++)
+            slGuest2.PlayerRng.Rewards.NextInt(1000);
+        slGuest2.PlayerOdds.CardRarity.Roll(CardRarityOddsType.RegularEncounter);
+        slGuest2.RelicGrabBag.PullFromFront(MegaCrit.Sts2.Core.Entities.Relics.RelicRarity.Common, slState2);
+        var safeRewards2 = ((HistoryBellCatchUpFlow)CatchUpRegistry.Default).BuildSafeSyncRewards(slState2, slGuest2, isRestored: false);
+        var safeSet2 = new RewardsSet(slGuest2);
+        safeSet2.WithCustomRewards(safeRewards2);
+        safeSet2.GenerateWithoutOffering().GetAwaiter().GetResult();
+
+        string SnapshotRewards(List<Reward> list)
+        {
+            var cardsFld = AccessTools.Field(typeof(CardReward), "_cards")!;
+            var relicFld = AccessTools.Field(typeof(RelicReward), "_relic")!;
+            var parts = new List<string>();
+            foreach (var r in list)
+            {
+                if (r is GoldReward g) parts.Add($"G:{g.Amount}");
+                else if (r is RelicReward rr) parts.Add($"R:{(relicFld.GetValue(rr) as RelicModel)?.Id.Entry}");
+                else if (r is AncientRelicChoiceReward anc) parts.Add($"A:{anc.Ancient?.Id.Entry}=[{string.Join(",", anc.Candidates.Select(c => c.Id.Entry))}]");
+                else if (r is PotionReward pr) parts.Add($"P:{pr.Potion?.Id.Entry}");
+                else if (r is CardReward cr)
+                {
+                    var cards = cardsFld.GetValue(cr) as List<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult>;
+                    parts.Add($"C:[{string.Join(",", cards?.Select(c => c.Card.Id.Entry) ?? [])}]");
+                }
+                else parts.Add(r.GetType().Name);
+            }
+            return string.Join("|", parts);
+        }
+        string snap1 = SnapshotRewards(safeSet1.Rewards);
+        string snap2 = SnapshotRewards(safeSet2.Rewards);
+        Require(snap1 == snap2, $"SL seed determinism violated!\n  Run1: {snap1}\n  Run2: {snap2}");
+
+        // Verify SafeSyncRewardRunner actually claims Gold + Relic + Ancient 1-of-3 + Card + Potion without throwing MutableModelException!
+        var safeRunnerType = typeof(MidRunJoin.Entry).Assembly.GetType("MidRunJoin.CatchUp.SafeSyncRewardRunner")!;
+        var selectSafeSyncMethod = AccessTools.Method(safeRunnerType, "SelectSafeSyncRewardAsync")!;
+        var cloneRelicMethod = AccessTools.Method(safeRunnerType, "CloneRelicForSync")!;
+        int preClaimGold = safeGuest.Gold;
+        int preClaimRelics = safeGuest.Relics.Count;
+        int preClaimDeck = safeGuest.Deck.Cards.Count;
+        var claimGold = safeSet1.Rewards.OfType<GoldReward>().First();
+        var claimRelic = safeSet1.Rewards.OfType<RelicReward>().First();
+        var claimAncient = safeSet1.Rewards.OfType<AncientRelicChoiceReward>().First();
+        var claimCard = safeSet1.Rewards.OfType<CardReward>().First();
+        var testRelicClone = (RelicModel)cloneRelicMethod.Invoke(null, [AccessTools.Field(typeof(RelicReward), "_relic")!.GetValue(claimRelic)!])!;
+        Require(testRelicClone.IsMutable, "CloneRelicForSync must return a mutable RelicModel copy");
+        bool gOk = ((Task<bool>)selectSafeSyncMethod.Invoke(null, [claimGold])!).GetAwaiter().GetResult();
+        bool rOk = ((Task<bool>)selectSafeSyncMethod.Invoke(null, [claimRelic])!).GetAwaiter().GetResult();
+        bool aOk = ((Task<bool>)selectSafeSyncMethod.Invoke(null, [claimAncient])!).GetAwaiter().GetResult();
+        bool cOk = ((Task<bool>)selectSafeSyncMethod.Invoke(null, [claimCard])!).GetAwaiter().GetResult();
+        Require(gOk && safeGuest.Gold > preClaimGold, $"SafeSync Gold claim failed (ok={gOk}, {preClaimGold}->{safeGuest.Gold})");
+        Require(rOk && safeGuest.Relics.Count >= preClaimRelics + 1, $"SafeSync Relic claim failed (ok={rOk}, {preClaimRelics}->{safeGuest.Relics.Count})");
+        Require(aOk && claimAncient.ClaimedRelic != null, $"SafeSync Ancient 1-of-3 claim failed (ok={aOk}, claimed={claimAncient.ClaimedRelic?.Id.Entry})");
+        Require(cOk && safeGuest.Deck.Cards.Count == preClaimDeck + 1, $"SafeSync Card claim failed (ok={cOk}, deck {preClaimDeck}->{safeGuest.Deck.Cards.Count})");
 
         // Verify Safe-Sync relic pulls come strictly from guest's native RelicGrabBag (NEVER another character's exclusive relics!)
         var otherCharRelicPools = new HashSet<RelicPoolModel>(
@@ -891,21 +995,20 @@ public static class FixtureTest
         Require(checkedSafeRelics >= 12, $"Expected >= 12 safe-sync RelicRewards for pool check, got {checkedSafeRelics}");
 
         // Verify SafeSyncRewardRunner isolation: never registers with RewardsSetSynchronizer and tracks active rewards cleanly
-        var safeRunnerType = typeof(MidRunJoin.Entry).Assembly.GetType("MidRunJoin.CatchUp.SafeSyncRewardRunner")!;
         var isSafeSyncRewardMethod = AccessTools.Method(safeRunnerType, "IsSafeSyncReward")!;
         var clearAllActiveMethod = AccessTools.Method(safeRunnerType, "ClearAllActive")!;
         clearAllActiveMethod.Invoke(null, null);
         Require(!(bool)isSafeSyncRewardMethod.Invoke(null, [safeRewards[0]])!,
             "Unregistered reward must not be marked active in SafeSyncRewardRunner");
 
-        // Verify 3-flag mod status split (TryGetMidRunJoinVersionStatus)
+        // Verify mod version status parsing (MinCompatibleCatchUpVersion == 0.5.6)
         var tryGetStatusMethod = AccessTools.Method(missingModType, "TryGetMidRunJoinVersionStatus")!;
-        object?[] statusArgs1 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["OtherMod-1.0.0", "MidRunJoin-0.5.3"] }, null, null];
-        Require((bool)tryGetStatusMethod.Invoke(null, statusArgs1)! && (bool)statusArgs1[2]! && (string)statusArgs1[1]! == "0.5.3",
-            $"Expected compatible status '0.5.3', got '{statusArgs1[1]}' compat={statusArgs1[2]}");
-        object?[] statusArgs2 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["MidRunJoin-0.4.0"] }, null, null];
+        object?[] statusArgs1 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["OtherMod-1.0.0", "MidRunJoin-0.5.6"] }, null, null];
+        Require((bool)tryGetStatusMethod.Invoke(null, statusArgs1)! && (bool)statusArgs1[2]! && (string)statusArgs1[1]! == "0.5.6",
+            $"Expected compatible status '0.5.6', got '{statusArgs1[1]}' compat={statusArgs1[2]}");
+        object?[] statusArgs2 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["MidRunJoin-0.5.5"] }, null, null];
         Require((bool)tryGetStatusMethod.Invoke(null, statusArgs2)! && !(bool)statusArgs2[2]! && ((string)statusArgs2[1]!).Contains("Incompatible"),
-            $"Expected Incompatible(0.4.0), got '{statusArgs2[1]}' compat={statusArgs2[2]}");
+            $"Expected Incompatible(0.5.5), got '{statusArgs2[1]}' compat={statusArgs2[2]}");
         object?[] statusArgs3 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["QuickSL-1.2.0"] }, null, null];
         Require(!(bool)tryGetStatusMethod.Invoke(null, statusArgs3)! && !(bool)statusArgs3[2]! && (string)statusArgs3[1]! == "Missing",
             $"Expected Missing status for other-modded peer, got '{statusArgs3[1]}' compat={statusArgs3[2]}");
@@ -1145,23 +1248,37 @@ public static class FixtureTest
             Require(lobby.IsAboutToBeginGame(), "Complete 4P ready roster rejected");
 
             // Verify host mod-presence logic on live LoadRunLobby:
-            // 1) Existing teammate (seat 2) without MidRunJoin must NOT show warning popup or block ready.
+            // 1) Existing teammate (seat 2) without MidRunJoin must be COMPLETELY IGNORED (no check, no popup, no marker changes).
             var processPeerVersion = AccessTools.Method(AccessTools.TypeByName("MidRunJoin.MissingModWarning"), "ProcessPeerVersionOnHost")!;
+            int? guest3MarkerBefore = lobby.Run.Players[2].Relics[0].FloorAddedToDeck;
             var unmoddedPeer = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
             unmoddedPeer.gameplayAffectingMods = [];
             unmoddedPeer.otherMods = [];
             Require(!(bool)processPeerVersion.Invoke(null, [lobby, 2UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)unmoddedPeer])!,
                 "Existing teammate without MidRunJoin must NOT raise host warning popup");
+            Require(lobby.Run.Players[2].Relics[0].FloorAddedToDeck == guest3MarkerBefore && guest3MarkerBefore == 244,
+                "Existing teammate check must leave guest 3 Safe-Sync marker (244) untouched");
             Require(__instance.GetNodeOrNull<Control>("MidRunJoinMissingModModal") == null,
                 "Existing teammate without MidRunJoin must NOT attach warning modal");
             Require(lobby.IsAboutToBeginGame(), "Existing teammate without MidRunJoin must NOT block IsAboutToBeginGame");
 
-            // 2) Newly joined guest (seat 3) WITH compatible older MidRunJoin-0.5.0 among many shuffled mods must NOT warn.
+            // 2) Newly joined guest (seat 3) WITH compatible latest MidRunJoin-0.5.6 among many shuffled mods must NOT warn.
             var moddedGuest3 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
             moddedGuest3.gameplayAffectingMods = ["ModA-1.0.0", "ModB-2.0.0"];
-            moddedGuest3.otherMods = ["ZMod-1.0.0", "MidRunJoin-0.5.0", "AMod-3.0.0"];
+            moddedGuest3.otherMods = ["ZMod-1.0.0", "MidRunJoin-0.5.6", "AMod-3.0.0"];
             Require(!(bool)processPeerVersion.Invoke(null, [lobby, 3UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)moddedGuest3])!,
-                "Guest 3 with compatible MidRunJoin-0.5.0 must NOT raise warning");
+                "Guest 3 with compatible MidRunJoin-0.5.6 must NOT raise warning");
+
+            // 2b) Newly joined guest (seat 4) with older MidRunJoin-0.5.5 MUST warn (minimum version bumped to 0.5.6).
+            var oldGuest4 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
+            oldGuest4.gameplayAffectingMods = [];
+            oldGuest4.otherMods = ["MidRunJoin-0.5.5"];
+            Require((bool)processPeerVersion.Invoke(null, [lobby, 4UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)oldGuest4])!,
+                "Guest 4 with older MidRunJoin-0.5.5 must raise host warning");
+            Require(lobby.Run.Players[3].Relics[0].FloorAddedToDeck == 1,
+                "Incompatible guest 4 catch-up marker must be cleared to 1");
+            Require(lobby.Run.Players[2].Relics[0].FloorAddedToDeck == 244,
+                "Compatible guest 3 Safe-Sync marker must stay intact when guest 4 is incompatible");
 
             // 3) Newly joined guest (seat 4) with ONLY decoy MidRunJoinSmoke-1.0.0 MUST warn & block until ignored.
             var decoyGuest4 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();

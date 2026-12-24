@@ -392,6 +392,8 @@ internal static class E2ETest
             if (!isTerminal)
             {
                 _guestBellRewardsHandled = true;
+                if (state.CurrentRoom is CombatRoom { IsPreFinished: true })
+                    Log.Info($"[MidRunJoinE2E] SURFACE_ORDER_OK peer={me.NetId} joinRewardsOnTopOfPreFinishedCombat=True");
                 var rewardsSet = (RewardsSet)AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet").GetValue(bellRewards)!;
                 Require(rewardsSet.Rewards.Count >= 2, $"Expected >= 2 CallingBell catch-up rewards, got {rewardsSet.Rewards.Count}");
                 _ = TaskHelper.RunSafely(ClaimGoldAndDismissBellRewardsAsync(node, bellRewards, rewardsSet, me));
@@ -636,78 +638,97 @@ internal static class E2ETest
             Require(me.Gold > beforeGold, $"Guest {me.NetId} gold did not increase after claiming GoldReward ({beforeGold} -> {me.Gold})");
 
             int relicsClaimed = 0;
+            int ancientsClaimed = 0;
             int cardsClaimed = 0;
-            if (_safeSyncMode)
+
+            // Claim a CardReward through the real NCardRewardSelectionScreen -> SafeSyncRewardRunner -> RewardSynchronizer path!
+            var cardReward = rewardsSet.Rewards.OfType<CardReward>().FirstOrDefault();
+            if (cardReward != null)
             {
-                // Claim a CardReward through the real NCardRewardSelectionScreen -> SafeSyncRewardRunner -> RewardSynchronizer path!
-                var cardReward = rewardsSet.Rewards.OfType<CardReward>().FirstOrDefault();
-                if (cardReward != null)
+                var cardTask = RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(cardReward);
+                for (int attempt = 0; attempt < 40 && !cardTask.IsCompleted; attempt++)
                 {
-                    var cardTask = RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(cardReward);
-                    // Drive the opened NCardRewardSelectionScreen by resolving its _completionSource to index 0
-                    for (int attempt = 0; attempt < 40 && !cardTask.IsCompleted; attempt++)
+                    await Task.Delay(50);
+                    if (NOverlayStack.Instance?.Peek() is { } top && top.GetType().Name == "NCardRewardSelectionScreen")
                     {
-                        await Task.Delay(50);
-                        if (NOverlayStack.Instance?.Peek() is { } top && top.GetType().Name == "NCardRewardSelectionScreen")
+                        var tcs = AccessTools.Field(top.GetType(), "_completionSource")?.GetValue(top) as TaskCompletionSource<int?>;
+                        if (tcs != null && !tcs.Task.IsCompleted)
                         {
-                            var tcs = AccessTools.Field(top.GetType(), "_completionSource")?.GetValue(top) as TaskCompletionSource<int?>;
-                            if (tcs != null && !tcs.Task.IsCompleted)
-                            {
-                                tcs.TrySetResult(0);
-                                break;
-                            }
+                            tcs.TrySetResult(0);
+                            break;
                         }
                     }
-                    bool cardOk = await cardTask;
-                    Require(cardOk && me.Deck.Cards.Count > beforeDeck,
-                        $"SafeSync guest {me.NetId} card claim failed (ok={cardOk}, deck {beforeDeck} -> {me.Deck.Cards.Count})");
-                    cardsClaimed = me.Deck.Cards.Count - beforeDeck;
                 }
-
-                // Claim a PotionReward if present
-                var potionReward = rewardsSet.Rewards.OfType<PotionReward>().FirstOrDefault();
-                if (potionReward != null)
-                    await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(potionReward);
-
-                // Claim a RelicReward if present (non-interactive preferred)
-                var safeRelic = rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault(r => r.Relic != null && !r.Relic.HasUponPickupEffect)
-                    ?? rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault();
-                if (safeRelic != null)
-                {
-                    await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(safeRelic);
-                    relicsClaimed = me.Relics.Count - beforeRelics;
-                }
+                bool cardOk = await cardTask;
+                Require(cardOk && me.Deck.Cards.Count > beforeDeck,
+                    $"Guest {me.NetId} card claim failed (ok={cardOk}, deck {beforeDeck} -> {me.Deck.Cards.Count})");
+                cardsClaimed = me.Deck.Cards.Count - beforeDeck;
             }
-            else if (_lateGameMode)
+
+            // Claim a PotionReward if present
+            var potionReward = rewardsSet.Rewards.OfType<PotionReward>().FirstOrDefault();
+            if (potionReward != null)
+                await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(potionReward);
+
+            // Claim a RelicReward if present (non-interactive preferred so headless bot doesn't hang on pickup modal)
+            var safeRelic = rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault(r => r.Relic != null && !r.Relic.HasUponPickupEffect)
+                ?? rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault();
+            if (safeRelic != null)
+            {
+                bool relicOk = await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(safeRelic);
+                Require(relicOk && me.Relics.Count > beforeRelics,
+                    $"Guest {me.NetId} relic claim failed (ok={relicOk}, relics {beforeRelics} -> {me.Relics.Count})");
+                relicsClaimed = me.Relics.Count - beforeRelics;
+            }
+
+            // Claim an Ancient 1-of-3 RelicReward if present (prefer non-interactive candidate)
+            var ancientReward = rewardsSet.Rewards.OfType<AncientRelicChoiceReward>().FirstOrDefault();
+            if (ancientReward != null)
+            {
+                int beforeAncRelics = me.Relics.Count;
+                var ancTask = RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(ancientReward);
+                for (int attempt = 0; attempt < 40 && !ancTask.IsCompleted; attempt++)
+                {
+                    await Task.Delay(50);
+                    if (NOverlayStack.Instance?.Peek() is { } top && top.GetType().Name == "NChooseARelicSelection")
+                    {
+                        var tcs = AccessTools.Field(top.GetType(), "_completionSource")?.GetValue(top) as TaskCompletionSource<IEnumerable<RelicModel>>;
+                        if (tcs != null && !tcs.Task.IsCompleted)
+                        {
+                            var pick = ancientReward.Candidates.FirstOrDefault(c => !c.HasUponPickupEffect)
+                                ?? ancientReward.Candidates[0];
+                            tcs.TrySetResult([pick]);
+                            if (GodotObject.IsInstanceValid(top as GodotObject))
+                                NOverlayStack.Instance.Remove(top);
+                            break;
+                        }
+                    }
+                }
+                bool ancOk = await ancTask;
+                Require(ancOk && me.Relics.Count > beforeAncRelics,
+                    $"Guest {me.NetId} ancient 1-of-3 relic claim failed (ok={ancOk}, relics {beforeAncRelics} -> {me.Relics.Count})");
+                ancientsClaimed = me.Relics.Count - beforeAncRelics;
+            }
+
+            if (_lateGameMode)
             {
                 int relicCount = rewardsSet.Rewards.OfType<RelicReward>().Count();
-                int upgradeCount = rewardsSet.Rewards.Count(r => r.GetType().Name.Contains("CardUpgradeReward", StringComparison.Ordinal));
+                int ancientCount = rewardsSet.Rewards.OfType<AncientRelicChoiceReward>().Count();
                 int removalCount = rewardsSet.Rewards.OfType<CardRemovalReward>().Count();
                 int cardCount = rewardsSet.Rewards.OfType<CardReward>().Count();
                 var scannedCounts = CatchUpHistoryScanner.Scan(RunManager.Instance.DebugOnlyGetState()!);
-                int expectedUpgrades = scannedCounts.RestSites / 2;
-                Log.Info($"[MidRunJoinE2E] LATEGAME_BELL_BREAKDOWN peer={me.NetId} total={rewardsSet.Rewards.Count} relics={relicCount} upgrades={upgradeCount} (expected={expectedUpgrades} from {scannedCounts.RestSites} rests) removals={removalCount} cards={cardCount}");
+                Log.Info($"[MidRunJoinE2E] LATEGAME_BELL_BREAKDOWN peer={me.NetId} total={rewardsSet.Rewards.Count} relics={relicCount} ancients={ancientCount} (expected={scannedCounts.AncientRooms}) removals={removalCount} cards={cardCount}");
                 Require(relicCount >= 1, $"LateGame guest {me.NetId} expected >= 1 RelicReward, got {relicCount}");
-                Require(upgradeCount == expectedUpgrades, $"LateGame guest {me.NetId} expected {expectedUpgrades} CardUpgradeReward(s) (from {scannedCounts.RestSites} RestSites), got {upgradeCount}");
+                Require(ancientCount == scannedCounts.AncientRooms, $"LateGame guest {me.NetId} expected {scannedCounts.AncientRooms} AncientRelicChoiceReward(s), got {ancientCount}");
                 Require(removalCount >= 1, $"LateGame guest {me.NetId} expected >= 1 CardRemovalReward (from Act 1 Boss), got {removalCount}");
                 Require(cardCount >= 4, $"LateGame guest {me.NetId} expected >= 4 CardRewards, got {cardCount}");
-
-                // Claim 1 non-interactive RelicReward (or first RelicReward without pickup modal) to prove real relic sync
-                var relicReward = rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault(r => r.Relic != null && !r.Relic.HasUponPickupEffect)
-                    ?? rewardsSet.Rewards.OfType<RelicReward>().FirstOrDefault();
-                if (relicReward != null)
-                {
-                    await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(relicReward);
-                    Require(me.Relics.Count > beforeRelics, $"LateGame guest {me.NetId} relic count did not increase ({beforeRelics} -> {me.Relics.Count})");
-                    relicsClaimed = me.Relics.Count - beforeRelics;
-                }
             }
 
             RunManager.Instance.RewardsSetSynchronizer.SkipLocalRewardsSet();
             if (GodotObject.IsInstanceValid(screen) && NOverlayStack.Instance?.Peek() == screen)
                 NOverlayStack.Instance.Remove(screen);
             _guestBellRewardsDone = true;
-            Log.Info($"[MidRunJoinE2E] CATCHUP_BELL_REWARDS_OK peer={me.NetId} totalRewards={rewardsSet.Rewards.Count} goldGained={me.Gold - beforeGold} cardsClaimed={cardsClaimed} relicsClaimed={relicsClaimed}");
+            Log.Info($"[MidRunJoinE2E] CATCHUP_BELL_REWARDS_OK peer={me.NetId} totalRewards={rewardsSet.Rewards.Count} goldGained={me.Gold - beforeGold} cardsClaimed={cardsClaimed} relicsClaimed={relicsClaimed} ancientsClaimed={ancientsClaimed}");
         }
         catch (Exception ex)
         {

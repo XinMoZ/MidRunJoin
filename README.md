@@ -5,7 +5,7 @@
 **Join friends mid-run or adjust your multiplayer party roster in *Slay the Spire 2***
 
 [![Steam Workshop](https://img.shields.io/badge/Steam%20Workshop-3844124271-1b2838?logo=steam)](https://steamcommunity.com/sharedfiles/filedetails/?id=3844124271)
-[![Version](https://img.shields.io/badge/version-0.5.5-blue)](MidRunJoin.json)
+[![Version](https://img.shields.io/badge/version-0.5.6-blue)](MidRunJoin.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![STS2 Branches](https://img.shields.io/badge/STS2-public%20%26%20public--beta-orange)](#compatibility)
 
@@ -32,7 +32,7 @@
 - **Add multiple guests at once**:
   - **Steam mode**: Pick from your Steam friends list (sorted by *Playing STS2* → *Online* → *Offline*, with search and *Online only* filter), or enter a non-friend SteamID64 manually.
   - **Local LAN / `--fastmp` mode**: Enter numeric player IDs directly.
-  - **Character selection**: Choose any available character or **`Random`** (assigned when hosting the updated lobby).
+  - **Character selection**: Choose any available character or **`Random`** (deterministically assigned from the run seed + player ID when hosting the updated lobby).
 - **Remove absent players (inline 3-button menu)**:
   - **Delete**: Removes the player from the save and makes them immediately available in the picker below.
   - **Save Progress**: Stashes the player's full personal state (deck, relics, potions, gold, HP, personal RNG, and relic grab bag) keyed to the current run's fingerprint (seed, start time, host, ascension, game mode, and acts).
@@ -41,26 +41,24 @@
 - **Automatic Steam invites & zero-side-effect cancel**: Automatically invites newly added guests over Steam when the updated lobby opens. Cancelling before starting leaves the original save, RNG streams, and relic pools untouched.
 
 ### Visited-Room Catch-Up Rewards
-Scans the **host's route** in `MapPointHistory` (compatible with split-path mods) and uses STS2's native `RewardsSet.GenerateRewardsFor` + `Hook.ModifyRewards` to generate and merge rewards into a single reward screen offered right after loading:
+Scans the **host's route** in `MapPointHistory` (compatible with split-path mods) and generates strictly **seed-deterministic** catch-up rewards (using isolated seed + player ID RNG streams so Save/Load never alters rewards and never mutates live player RNG or rarity odds), presented in a single reward screen right after loading (on a post-combat reward screen, the mid-run join reward screen always opens on top so catch-up rewards are claimed first, followed by post-combat rewards underneath):
 
 | Room Type | Catch-Up Reward |
 |---|---|
-| **Enemy / Elite / Boss** | Native encounter drops (merged into 1 Gold slot; Potions capped to potion slots; supports modded reward hooks) + 1 Card Removal per Boss |
-| **Treasure Room** | Rolled Treasure Gold + Relic |
+| **Enemy / Elite / Boss** | Encounter Gold (merged into 1 Gold slot), native per-character Card drops, Elite Relic, capped Potions, + 1 Card Removal per Boss |
+| **Treasure Room** | Rolled Treasure Gold + Relic from the guest's native character/shared relic pool |
 | **Unknown (`???`) / Merchant (Shop)** | +10 Gold each |
-| **Rest Site** | 1 Card Upgrade per 2 Rest Sites (rounded down) |
 | **Ancient (incl. Neow)** | 1 native choose-1-of-3 Ancient Relic reward per visited Ancient |
 | **HP** | Current HP initialized to match the party's average remaining HP% |
-| **Custom Mode Modifiers** | Per-player run-start Modifiers (`GenerateNeowOption` / `ClearsPlayerDeck`) run once for fresh guests (skipped for restored stashed players) |
 
-### Adaptive Safe-Sync & Host Missing-Mod Warning
+### Unified Safe-Sync & Host Missing-Mod Warning
 - **Early-floor history backfill**: The host backfills empty `PlayerMapPointHistoryEntry` placeholders for newly added guests across earlier floors (alongside [HistorySafety.cs](src/HistorySafety.cs)), preventing post-run Game Over and Run History hover crashes even on unmodded clients.
-- **Adaptive sync mode**:
-  - **All peers have MidRunJoin**: Full catch-up mode (native drops, card upgrades, per-player custom modifiers).
-  - **Unmodded teammate present**: Automatically switches to **Safe-Sync mode**—runs locally on the joining guest using a detached RNG and emits only `RewardSynchronizer`-broadcastable rewards (gold, cards, pre-picked relics, potions, Ancient 1-of-3, card removals), skipping card upgrades and custom modifiers so unmodded teammates never desync.
-- **Host-side missing-mod warning modal**: When the host detects one or more joining peers without MidRunJoin (via `GetVersionInfoForPeer`), a modal lists all missing-mod players in a vertical list with role badges and two buttons:
+- **Unified Safe-Sync (Zero dependency on existing teammates)**:
+  - All catch-up rewards always run locally on the joining guest via `SafeSyncRewardRunner` and STS2's native `RewardSynchronizer` (`RewardObtainedMessage` / `CardRemovedMessage`), completely detached from `RewardsSetSynchronizer`.
+  - **Existing teammates' mods/versions are never checked and never matter**—all interactions are strictly between the host and newly joining guests, and SL reloads never fall back to lockstep `RewardsSetSynchronizer` mode.
+- **Host-side missing-mod warning modal**: When the host detects one or more **newly joining guests** without a compatible `MidRunJoin` version (`>= 0.5.6`, via `GetVersionInfoForPeer`), a modal lists those guests in a vertical list with role badges and two buttons:
   1. **Open Workshop**: Opens the Steam Workshop page securely via Steam Overlay (`SteamFriends.ActivateGameOverlayToWebPage`), or displays a translucent toast if Steam Overlay is unavailable.
-  2. **Ignore & Enter with Starter State** / **Ignore & Enter with Saved State** *(Starter State takes priority if both fresh guests and saved teammates are missing the mod)*.
+  2. **Ignore & Enter with Starter State** / **Ignore & Enter with Saved State** *(Starter State takes priority if both fresh guests and restored guests are missing a compatible version)*.
 
 ---
 

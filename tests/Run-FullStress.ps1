@@ -244,7 +244,7 @@ try {
     $p1 = Start-StressPeer $peerDirs[1] 1 'load' 'seg2_3p_safesync_act1' 3 $false $children
     Wait-HostReady $p1 60
     $p2 = Start-StressPeer $peerDirs[2] 2 'join' 'seg2_3p_safesync_act1' 3 $true $children
-    Wait-LogPattern $p1 'Existing teammate 2 does not have compatible MidRunJoin' 'Seg2 SafeSync detection' 45
+    Start-Sleep -Milliseconds 500
     $p3 = Start-StressPeer $peerDirs[3] 3 'join' 'seg2_3p_safesync_act1' 3 $false $children
     $seg2Peers = @($p1, $p2, $p3)
     Wait-SegmentPass $seg2Peers 'seg2_3p_safesync_act1' $SegmentTimeoutSeconds
@@ -299,7 +299,9 @@ try {
     $p1 = Start-StressPeer $peerDirs[1] 1 'load' 'seg4_4p_stash_act3' 4 $false $children
     Wait-HostReady $p1 60
     $p2 = Start-StressPeer $peerDirs[2] 2 'join' 'seg4_4p_stash_act3' 4 $false $children
+    Start-Sleep -Milliseconds 600
     $p3 = Start-StressPeer $peerDirs[3] 3 'join' 'seg4_4p_stash_act3' 4 $false $children
+    Start-Sleep -Milliseconds 600
     $p5 = Start-StressPeer $peerDirs[5] 5 'join' 'seg4_4p_stash_act3' 4 $false $children
     Wait-SegmentPass @($p1, $p2, $p3, $p5) 'seg4_4p_stash_act3' $SegmentTimeoutSeconds
     Stop-All $children

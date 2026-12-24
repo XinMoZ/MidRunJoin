@@ -153,6 +153,20 @@ internal static class Candidate
         return result;
     }
 
+    internal static CharacterModel ResolveRandomCharacter(
+        string? seedString,
+        ulong guestId,
+        IReadOnlyList<CharacterModel> characters)
+    {
+        if (characters == null || characters.Count == 0)
+            throw new ArgumentException("Character list cannot be empty.", nameof(characters));
+        var ordered = characters
+            .OrderBy(c => c.Id.Entry, StringComparer.Ordinal)
+            .ToArray();
+        var rng = Compat.CreateDeterministicRng(seedString ?? "", 0, $"MidRunJoin.RandomChar.{guestId}");
+        return ordered[rng.NextInt(ordered.Length)];
+    }
+
     internal static SerializableRun Prepare(SerializableRun checkpoint, ulong guestId) =>
         Prepare(checkpoint, [new GuestSpec(guestId, ModelDb.Character<Ironclad>())], null, null);
 
@@ -256,10 +270,12 @@ internal static class Candidate
                     serializedGuest = guest.ToSerializable();
                 }
 
-                if (!isCombatStart && (hasCatchUpFlow || (!isRestored && candidate.Modifiers.Count > 0)) && serializedGuest.Relics.Count > 0)
+                if (!isCombatStart && hasCatchUpFlow && serializedGuest.Relics.Count > 0)
                 {
-                    string markerFlow = hasCatchUpFlow ? catchUpFlowId! : NoneCatchUpFlow.FlowId;
-                    serializedGuest.Relics[0].FloorAddedToDeck = CatchUpCoordinator.EncodeFlowMarker(markerFlow, isRestored);
+                    serializedGuest.Relics[0].FloorAddedToDeck = CatchUpCoordinator.EncodeFlowMarker(
+                        catchUpFlowId!,
+                        isRestored,
+                        safeSync: true);
                 }
                 candidate.Players.Add(serializedGuest);
 

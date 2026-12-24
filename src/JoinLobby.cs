@@ -1159,10 +1159,11 @@ internal static class JoinLobby
                     PlayerStash.SaveForRun(run, stagedStashes.Values);
 
                 string flowId = queued.Count > 0 ? flows[Math.Max(0, flowPicker.Selected)].Id : NoneCatchUpFlow.FlowId;
+                string seedString = run.SerializableRng?.Seed ?? "";
                 var resolvedGuests = queued
                     .Select(g => new GuestSpec(
                         g.GuestId,
-                        g.Character ?? characters[Random.Shared.Next(characters.Length)],
+                        g.Character ?? Candidate.ResolveRandomCharacter(seedString, g.GuestId, characters),
                         g.RestoredPlayer))
                     .ToArray();
                 StartExpandedLobby(__instance, run, resolvedGuests, flowId, removedIds.ToArray());

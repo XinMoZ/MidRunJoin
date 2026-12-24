@@ -174,31 +174,26 @@ try {
     Stop-All $children
     Start-Sleep -Seconds 1
 
-    Write-Host "=== [SafeSync E2E 4/4] Phase 2 (Mixed-Mod SafeSync): Host(+MidRunJoin) + Existing Peer2(-MidRunJoin,+OtherMod) + Guest3(+MidRunJoin) ==="
+    Write-Host "=== [SafeSync E2E 4/4] Phase 2 (Join-Order Stress + Unmodded Existing Teammate): Guest3(+MidRunJoin) joins BEFORE Existing Peer2(-MidRunJoin,+OtherMod) ==="
     $p1 = Start-Peer $peer1Dir 1 'load' 'safesync_p2' 'safesync_p2.log' $false $children
     Wait-ForPort $p1.Proc $p1.Log 60
-    # Existing teammate WITHOUT MidRunJoin joins first so Host downgrades run marker to Safe-Sync (244)
-    $p2 = Start-Peer $peer2Dir 2 'join' 'safesync_p2' 'safesync_p2.log' $true $children
-    Wait-ForLogPattern $p1 'Existing teammate 2 does not have compatible MidRunJoin' 'SafeSync Peer2 detection' 45
-    Write-Host "  Host silently detected existing teammate 2 lacks MidRunJoin (no popup)!"
-
+    # Guest 3 joins FIRST (before existing unmodded teammate 2) to prove join order NEVER causes mode split!
     $p3 = Start-Peer $peer3Dir 3 'join' 'safesync_p2' 'safesync_p2.log' $false $children
+    Start-Sleep -Milliseconds 1500
+    $p2 = Start-Peer $peer2Dir 2 'join' 'safesync_p2' 'safesync_p2.log' $true $children
     $allPeers = @($p1, $p2, $p3)
     Wait-ForMarker $allPeers 'PHASE2_PASS' 'SafeSync Phase 2' $PhaseTimeoutSeconds
 
-    # Verify strict zero-desync, RewardSynchronizer sync, and exact cross-peer state parity!
+    # Verify strict zero-desync, RewardSynchronizer sync, zero existing-teammate checks, and exact cross-peer state parity!
     $hostLog = Read-Text $p1.Log
     $p2Log = Read-Text $p2.Log
     $p3Log = Read-Text $p3.Log
 
-    if ($hostLog -notmatch 'AllJoiningGuestsCompatible=True, AllPeersHaveMidRunJoin=False') {
-        throw "Host missing expected 3-flag compatibility log! Log: $($p1.Log)"
+    if ($hostLog -notmatch 'EffectiveCatchUpMode=SafeSync') {
+        throw "Host did not enter unified SafeSync mode! Log: $($p1.Log)"
     }
-    if ($hostLog -notmatch 'EffectiveMode=SafeSync') {
-        throw "Host did not enter SafeSync mode! Log: $($p1.Log)"
-    }
-    if ($hostLog -match 'lacks compatible MidRunJoin') {
-        throw "Host unexpectedly triggered missing-mod warning popup for existing teammate! Log: $($p1.Log)"
+    if ($hostLog -match 'Existing teammate 2|lacks compatible MidRunJoin') {
+        throw "Host unexpectedly inspected or warned about existing teammate 2! Log: $($p1.Log)"
     }
     if ($p2Log -match '\[MidRunJoin\] Checkpoint lobby enabled') {
         throw "Peer2 unexpectedly loaded MidRunJoin despite is_enabled=false! Log: $($p2.Log)"
@@ -223,10 +218,13 @@ try {
                 throw "DESYNC/ERROR matched '$badPattern' on peer$($p.Id)! Log: $($p.Log)"
             }
         }
-        foreach ($marker in 'SCALING_OK', 'PLAYED', 'END_TURN_1', 'TURN_2_REACHED', 'REWARDS_OK', 'ROOM_NEXT_ENTERED', 'PHASE2_PASS') {
+        foreach ($marker in 'SCALING_OK', 'PLAYED', 'END_TURN_1', 'REWARDS_OK', 'ROOM_NEXT_ENTERED', 'PHASE2_PASS') {
             if ($txt -notmatch "\[MidRunJoinE2E\] $marker") {
                 throw "Missing marker $marker on peer$($p.Id)! Log: $($p.Log)"
             }
+        }
+        if ($p.Id -eq 1 -and $txt -notmatch '\[MidRunJoinE2E\] TURN_2_REACHED') {
+            throw "Missing TURN_2_REACHED on host peer1! Log: $($p.Log)"
         }
         $m = [regex]::Match($txt, '\[MidRunJoinE2E\] GUEST3_STATE peer=\d+ (gold=\d+ deck=\d+ relics=\d+ potions=\d+)')
         if (!$m.Success) {

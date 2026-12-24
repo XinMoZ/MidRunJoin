@@ -162,13 +162,20 @@ try {
 
     foreach ($p in $p2Peers) {
         $txt = Read-Text $p.Log
-        foreach ($marker in 'SCALING_OK', 'PLAYED', 'END_TURN_1', 'TURN_2_REACHED', 'REWARDS_OK', 'ROOM_NEXT_ENTERED', 'PHASE2_PASS') {
+        foreach ($marker in 'SCALING_OK', 'PLAYED', 'END_TURN_1', 'REWARDS_OK', 'ROOM_NEXT_ENTERED', 'PHASE2_PASS') {
             if ($txt -notmatch "\[MidRunJoinE2E\] $marker") {
                 throw "Missing marker $marker in Phase 2 peer$($p.Id) log: $($p.Log)"
             }
         }
-        if ($p.Id -in 3, 4 -and $txt -notmatch '\[MidRunJoinE2E\] CATCHUP_BELL_REWARDS_OK') {
-            throw "Missing CATCHUP_BELL_REWARDS_OK in Phase 2 guest peer$($p.Id) log: $($p.Log)"
+        if ($p.Id -eq 1 -and $txt -notmatch '\[MidRunJoinE2E\] TURN_2_REACHED') {
+            throw "Missing TURN_2_REACHED in Phase 2 host log: $($p.Log)"
+        }
+        if ($p.Id -in 3, 4) {
+            foreach ($gm in 'SURFACE_ORDER_OK', 'CATCHUP_BELL_REWARDS_OK') {
+                if ($txt -notmatch "\[MidRunJoinE2E\] $gm") {
+                    throw "Missing $gm in Phase 2 guest peer$($p.Id) log: $($p.Log)"
+                }
+            }
         }
         if ($p.Id -eq 1 -and $txt -notmatch '\[MidRunJoinE2E\] SAVE4P_OK') {
             throw "Missing SAVE4P_OK in Phase 2 host log: $($p.Log)"

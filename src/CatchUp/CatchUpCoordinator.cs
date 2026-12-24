@@ -171,37 +171,34 @@ public static class CatchUpCoordinator
             }
             ScheduledRuns.Add(state, new object());
 
-            bool allGuestsCompat = LastLobbyAllJoiningGuestsCompatible;
-            bool allPeersHaveMod = LastLobbyAllPeersHaveMidRunJoin;
-            bool allPeersSupportFull = LastLobbyAllPeersSupportFullCatchUp;
-            bool forceSafeSync = !allPeersSupportFull;
-
+            // Catch-up ALWAYS executes in Safe-Sync mode via native RewardSynchronizer so:
+            // 1. Existing teammates' mods/versions never matter and are never checked.
+            // 2. SL (even via vanilla Continue without ExpandedSession) never falls back to Full mode.
+            // 3. PreFinishedRoom post-combat RewardsSet never collides on RewardsSetSynchronizer.
             LastLobbyAllJoiningGuestsCompatible = true;
             LastLobbyAllPeersHaveMidRunJoin = true;
-            LastLobbyAllPeersSupportFullCatchUp = true;
+            LastLobbyAllPeersSupportFullCatchUp = false;
 
-            // Offer in deterministic seat order on every peer so synchronizers stay 100% aligned.
+            // Offer in deterministic seat order on every peer.
             var pending = new List<(Player Guest, string FlowId, bool IsRestored, bool SafeSync, int RawMarker)>();
             foreach (var player in state.Players)
             {
                 var markedRelic = player.Relics.FirstOrDefault(r => r.FloorAddedToDeck >= MarkerBase);
                 int rawMarker = markedRelic?.FloorAddedToDeck ?? 0;
-                if (TryConsumeMarker(player, out string flowId, out bool isRestored, out bool safeSync))
+                if (TryConsumeMarker(player, out string flowId, out bool isRestored, out _))
                 {
-                    bool effectiveSafeSync = safeSync || forceSafeSync;
-                    // CRITICAL for ChecksumTracker parity with unmodded peers:
+                    const bool effectiveSafeSync = true;
+                    // CRITICAL for ChecksumTracker parity with unmodded existing teammates:
                     // Unmodded peers do not run MidRunJoin, so their live RelicModel.FloorAddedToDeck
-                    // stays at rawMarker (e.g. 244). In Safe-Sync mode we preserve rawMarker on the
-                    // live RelicModel so NetFullCombatState checksums match 100% across modded & unmodded
-                    // peers, while AfterRunStateToSerializable strips >= 240 to 1 on disk saves.
-                    if (effectiveSafeSync && markedRelic != null)
+                    // stays at rawMarker (e.g. 244). Preserve rawMarker on the live RelicModel so
+                    // NetFullCombatState checksums match 100% across modded & unmodded peers, while
+                    // StripMarkersFromSavedRun strips >= 240 to 1 on disk saves.
+                    if (markedRelic != null)
                         markedRelic.FloorAddedToDeck = rawMarker;
 
                     Log.Info(
                         $"[MidRunJoin] Catch-up decision for guest {player.NetId}: " +
-                        $"AllJoiningGuestsCompatible={allGuestsCompat}, AllPeersHaveMidRunJoin={allPeersHaveMod}, " +
-                        $"AllPeersSupportFullCatchUp={allPeersSupportFull}, Marker={rawMarker}, " +
-                        $"ForceSafeSync={forceSafeSync}, EffectiveMode={(effectiveSafeSync ? "SafeSync" : "Full")}");
+                        $"Flow={flowId}, Restored={isRestored}, Marker={rawMarker}, EffectiveMode=SafeSync (unified)");
                     pending.Add((player, flowId, isRestored, effectiveSafeSync, rawMarker));
                 }
             }
@@ -260,49 +257,44 @@ public static class CatchUpCoordinator
         RunState state,
         List<(Player Guest, string FlowId, bool IsRestored, bool SafeSync, int RawMarker)> pending)
     {
-        foreach (var (guest, flowId, isRestored, safeSync, _) in pending)
+        // On a PreFinishedRoom (post-combat reward screen), wait briefly for the vanilla post-combat
+        // NRewardsScreen to open underneath first so the join catch-up screen opens cleanly on top
+        // (SafeSyncRewardRunner.PostfixOverlayPush also guarantees surface ordering if post-combat pushes late).
+        if (!MegaCrit.Sts2.Core.TestSupport.TestMode.IsOn &&
+            state.CurrentRoom is CombatRoom { IsPreFinished: true } &&
+            pending.Any(p => LocalContext.IsMe(p.Guest)))
+        {
+            for (int i = 0; i < 15; i++)
+            {
+                if (MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen)
+                    break;
+                await Task.Delay(30);
+            }
+        }
+
+        foreach (var (guest, flowId, isRestored, _, _) in pending)
         {
             try
             {
-                if (safeSync)
+                // Unified Safe-Sync delivery: ONLY the joining guest opens a detached local NRewardsScreen
+                // backed by SafeSyncRewardRunner (native RewardSynchronizer: RewardObtainedMessage /
+                // CardRemovedMessage). RewardsSetSynchronizer is NEVER touched, existing teammates' mods
+                // are completely irrelevant, and SL never falls back to Full mode.
+                if (!LocalContext.IsMe(guest))
                 {
-                    // In safe-sync mode, ONLY the joining guest opens a detached local NRewardsScreen
-                    // backed by SafeSyncRewardRunner (native RewardSynchronizer: RewardObtainedMessage /
-                    // CardRemovedMessage). RewardsSetSynchronizer is NEVER touched, so Host and unmodded
-                    // peers never experience buffered RewardSelectedMessage mismatches or desyncs.
-                    if (!LocalContext.IsMe(guest))
-                    {
-                        Log.Info($"[MidRunJoin] Safe-sync mode: skipping non-local catch-up for guest {guest.NetId} (sync arrives via native RewardSynchronizer).");
-                        continue;
-                    }
-
-                    var safeFlow = CatchUpRegistry.GetById(flowId);
-                    var safeRewards = safeFlow.BuildSafeSyncRewards(state, guest, isRestored);
-                    if (safeRewards.Count == 0)
-                    {
-                        Log.Info($"[MidRunJoin] Safe-sync flow '{safeFlow.Id}' (restored={isRestored}) produced 0 rewards for guest {guest.NetId}.");
-                        continue;
-                    }
-                    Log.Info($"[MidRunJoin] Offering {safeRewards.Count} safe-sync catch-up reward(s) locally to guest {guest.NetId} via RewardSynchronizer (flow={safeFlow.Id}, restored={isRestored}).");
-                    await SafeSyncRewardRunner.OfferAsync(state, guest, safeRewards);
+                    Log.Info($"[MidRunJoin] Safe-sync mode: skipping non-local catch-up for guest {guest.NetId} (sync arrives via native RewardSynchronizer).");
                     continue;
                 }
 
-                // Only fresh guests trigger one-time run-start modifiers; restored stashed players already ran them.
-                if (!isRestored)
-                    await ApplyPerPlayerRunStartModifiersAsync(state, guest);
-
-                var flow = CatchUpRegistry.GetById(flowId);
-                var rewards = isRestored
-                    ? flow.BuildDeltaRewards(state, guest)
-                    : flow.BuildRewards(state, guest);
-                if (rewards.Count == 0)
+                var safeFlow = CatchUpRegistry.GetById(flowId);
+                var safeRewards = safeFlow.BuildSafeSyncRewards(state, guest, isRestored);
+                if (safeRewards.Count == 0)
                 {
-                    Log.Info($"[MidRunJoin] CatchUp flow '{flow.Id}' (restored={isRestored}) produced 0 rewards for guest {guest.NetId}.");
+                    Log.Info($"[MidRunJoin] Safe-sync flow '{safeFlow.Id}' (restored={isRestored}) produced 0 rewards for guest {guest.NetId}.");
                     continue;
                 }
-                Log.Info($"[MidRunJoin] Offering {rewards.Count} merged catch-up reward(s) to guest {guest.NetId} (flow={flow.Id}, restored={isRestored}).");
-                _ = TaskHelper.RunSafely(RewardsCmd.OfferCustom(guest, rewards));
+                Log.Info($"[MidRunJoin] Offering {safeRewards.Count} safe-sync catch-up reward(s) locally to guest {guest.NetId} via RewardSynchronizer (flow={safeFlow.Id}, restored={isRestored}).");
+                await SafeSyncRewardRunner.OfferAsync(state, guest, safeRewards);
             }
             catch (Exception ex)
             {

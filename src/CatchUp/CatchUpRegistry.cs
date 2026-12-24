@@ -48,22 +48,26 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         BuildRewardsCore(state, guest, excludePlayerPresentId: guest.NetId);
 
     /// <summary>
-    /// Safe-sync reward generation used when at least one peer in the lobby does NOT have MidRunJoin
-    /// installed. Uses a detached deterministic <see cref="MegaCrit.Sts2.Core.Random.Rng"/> so neither
-    /// <see cref="Player.PlayerRng"/> nor <see cref="RunState.SharedRelicGrabBag"/> is mutated, and
-    /// emits only reward types natively broadcast by STS2's <c>RewardSynchronizer</c> (Gold, Cards,
-    /// pre-picked Relics, Potions, Ancient 1-of-3 relics, and Card Removals), skipping
-    /// <c>CardUpgradeReward</c> which relies on lockstep <c>PlayerChoiceSynchronizer</c>.
+    /// Strictly seed-deterministic Safe-Sync reward generation used for all mid-run catch-up deliveries.
+    /// Every reward category (Gold, Relics, Ancients, Potions, Cards) uses isolated seed-derived
+    /// <see cref="MegaCrit.Sts2.Core.Random.Rng"/> streams keyed by <c>(StringSeed, guest.NetId, isRestored)</c>
+    /// so neither <see cref="Player.PlayerRng"/>, <see cref="Player.PlayerOdds"/>, nor live grab bags are mutated,
+    /// guaranteeing 100% identical rewards across SL reloads and zero conflicts with <c>PreFinishedRoom</c>.
     /// </summary>
     public List<Reward> BuildSafeSyncRewards(RunState state, Player guest, bool isRestored)
     {
         ulong? excludeId = isRestored ? guest.NetId : null;
         var counts = CatchUpHistoryScanner.Scan(state, excludeId);
         var breakdown = HistoryBellFormula.Compute(counts);
-        var rng = Compat.CreateDeterministicRng(
-            state.Rng.StringSeed,
-            (int)(guest.NetId & 0x7FFFFFFF),
-            isRestored ? "MidRunJoin.SafeSyncDelta" : "MidRunJoin.SafeSync");
+        string seed = state.Rng.StringSeed;
+        string streamPrefix = isRestored
+            ? $"MidRunJoin.CatchUp.Delta.{guest.NetId}"
+            : $"MidRunJoin.CatchUp.Fresh.{guest.NetId}";
+
+        var goldRng = Compat.CreateDeterministicRng(seed, 0, $"{streamPrefix}.Gold");
+        var relicRng = Compat.CreateDeterministicRng(seed, 0, $"{streamPrefix}.Relics");
+        var relicBagRng = Compat.CreateDeterministicRng(seed, 0, $"{streamPrefix}.RelicBag");
+        var potionRollRng = Compat.CreateDeterministicRng(seed, 0, $"{streamPrefix}.PotionRoll");
 
         int totalGold = breakdown.FlatBonusGold;
         var visitedCombats = CatchUpHistoryScanner.GetVisitedCombatRooms(state, excludeId);
@@ -71,47 +75,59 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         int relicCount = counts.TreasureRooms;
         int potionCount = 0;
 
-        foreach (var (roomType, _) in visitedCombats)
+        for (int combatIdx = 0; combatIdx < visitedCombats.Count; combatIdx++)
         {
-            var (minGold, maxGold) = roomType switch
-            {
-                RoomType.Elite => (HistoryBellFormula.EliteGoldMin, HistoryBellFormula.EliteGoldMaxExclusive),
-                RoomType.Boss => (HistoryBellFormula.BossGoldMin, HistoryBellFormula.BossGoldMaxExclusive),
-                _ => (HistoryBellFormula.MonsterGoldMin, HistoryBellFormula.MonsterGoldMaxExclusive)
-            };
-            totalGold += rng.NextInt(minGold, maxGold);
+            var (roomType, encounterId) = visitedCombats[combatIdx];
+            var (minGold, maxGoldExclusive) = ResolveCombatGoldRange(roomType, encounterId);
+            totalGold += minGold < maxGoldExclusive
+                ? goldRng.NextInt(minGold, maxGoldExclusive)
+                : minGold;
 
-            var cardReward = Compat.CreateCardReward(
-                Compat.WithIsFromCombatIfSupported(CardCreationOptions.ForRoom(guest, roomType)),
-                3,
-                guest);
-            cardReward.SetRng(rng);
+            // Bind each CardReward to its own seed-derived Rng via CardCreationOptions.WithRngOverride
+            // and CardCreationSource.Other so CardFactory.RollForRarity uses RollWithBaseOdds (exact room
+            // rarity table) and NEVER reads or mutates guest.PlayerRng / guest.PlayerOdds.CardRarity.
+            var cardRng = Compat.CreateDeterministicRng(seed, combatIdx, $"{streamPrefix}.Card");
+            var rarityOdds = roomType switch
+            {
+                RoomType.Elite => CardRarityOddsType.EliteEncounter,
+                RoomType.Boss => CardRarityOddsType.BossEncounter,
+                _ => CardRarityOddsType.RegularEncounter
+            };
+            var cardOpts = Compat.WithRngOverrideIfSupported(
+                Compat.WithIsFromCombatIfSupported(
+                    new CardCreationOptions([guest.Character.CardPool], CardCreationSource.Other, rarityOdds)),
+                cardRng);
+            var cardReward = Compat.CreateCardReward(cardOpts, 3, guest);
+            cardReward.SetRng(cardRng);
             cardRewards.Add(cardReward);
 
             if (roomType == RoomType.Elite)
                 relicCount++;
 
-            if (potionCount < Math.Max(1, guest.MaxPotionCount) && rng.NextFloat() < 0.40f)
+            if (potionCount < Math.Max(1, guest.MaxPotionCount) && potionRollRng.NextFloat() < 0.40f)
                 potionCount++;
         }
 
         for (int i = 0; i < counts.TreasureRooms; i++)
-            totalGold += rng.NextInt(HistoryBellFormula.TreasureGoldMin, HistoryBellFormula.TreasureGoldMaxExclusive);
+            totalGold += goldRng.NextInt(HistoryBellFormula.TreasureGoldMin, HistoryBellFormula.TreasureGoldMaxExclusive);
 
         var rewards = new List<Reward>();
 
         if (totalGold > 0)
         {
             var goldReward = new GoldReward(totalGold, guest);
-            goldReward.SetRng(rng);
+            goldReward.SetRng(goldRng);
             rewards.Add(goldReward);
         }
 
+        // Build a fresh detached RelicGrabBag strictly from seed + guest's native character/shared pools
+        // so PreFinishedRoom relic drops or SL timing can NEVER shift relic order, while excluding relics
+        // already owned by the guest.
         var excludedRelics = new HashSet<ModelId>(guest.Relics.Select(r => r.Id));
-        var detachedGrabBag = CloneGuestRelicGrabBag(guest, rng);
+        var detachedGrabBag = BuildDetachedSeededRelicGrabBag(guest, relicBagRng);
         for (int i = 0; i < relicCount; i++)
         {
-            var rarity = RelicFactory.RollRarity(rng);
+            var rarity = RelicFactory.RollRarity(relicRng);
             var chosen = detachedGrabBag.PullFromFront(rarity, r => !excludedRelics.Contains(r.Id), state)
                          ?? RelicFactory.FallbackRelic;
             excludedRelics.Add(chosen.Id);
@@ -122,10 +138,12 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         int ancientChoiceCount = 0;
         if (visitedAncientIds.Count > 0)
         {
-            foreach (var ancientId in visitedAncientIds)
+            for (int aIdx = 0; aIdx < visitedAncientIds.Count; aIdx++)
             {
+                var ancientId = visitedAncientIds[aIdx];
                 var ancient = ResolveAncient(ancientId);
-                var candidates = GenerateNativeAncientCandidates(ancient, state, guest, excludedRelics, rng);
+                var ancientRng = Compat.CreateDeterministicRng(seed, aIdx, $"{streamPrefix}.Ancient.{ancientId?.Entry ?? "UNKNOWN"}");
+                var candidates = GenerateNativeAncientCandidates(ancient, state, guest, excludedRelics, ancientRng);
                 if (candidates.Count > 0)
                 {
                     rewards.Add(new AncientRelicChoiceReward(ancient, candidates, guest));
@@ -139,8 +157,9 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
 
         for (int i = 0; i < potionCount; i++)
         {
+            var potionRng = Compat.CreateDeterministicRng(seed, i, $"{streamPrefix}.Potion");
             var potionReward = new PotionReward(guest);
-            potionReward.SetRng(rng);
+            potionReward.SetRng(potionRng);
             rewards.Add(potionReward);
         }
 
@@ -150,18 +169,35 @@ public sealed class HistoryBellCatchUpFlow : ICatchUpFlow
         return rewards;
     }
 
-    /// <summary>
-    /// Clones <see cref="Player.RelicGrabBag"/> using STS2's native serialization so Safe-Sync relic
-    /// pulls follow the exact per-character, per-seed grab bag order without mutating live player or
-    /// shared grab bags.
-    /// </summary>
-    private static RelicGrabBag CloneGuestRelicGrabBag(Player guest, Rng fallbackRng)
+    private static (int Min, int MaxExclusive) ResolveCombatGoldRange(RoomType roomType, ModelId? encounterId)
     {
-        if (guest.RelicGrabBag != null && guest.RelicGrabBag.IsPopulated)
-            return RelicGrabBag.FromSerializable(guest.RelicGrabBag.ToSerializable());
+        try
+        {
+            var encounter = ResolveEncounter(roomType, encounterId);
+            if (encounter != null && encounter.MaxGoldReward >= encounter.MinGoldReward && encounter.MaxGoldReward > 0)
+                return (Math.Max(0, encounter.MinGoldReward), encounter.MaxGoldReward + 1);
+        }
+        catch
+        {
+            // Fall through to formula defaults.
+        }
 
+        return roomType switch
+        {
+            RoomType.Elite => (HistoryBellFormula.EliteGoldMin, HistoryBellFormula.EliteGoldMaxExclusive),
+            RoomType.Boss => (HistoryBellFormula.BossGoldMin, HistoryBellFormula.BossGoldMaxExclusive),
+            _ => (HistoryBellFormula.MonsterGoldMin, HistoryBellFormula.MonsterGoldMaxExclusive)
+        };
+    }
+
+    /// <summary>
+    /// Populates a detached <see cref="RelicGrabBag"/> using STS2's native per-character and shared relic
+    /// pools with a strictly seed-derived <see cref="Rng"/>, completely independent of live grab-bag mutations.
+    /// </summary>
+    private static RelicGrabBag BuildDetachedSeededRelicGrabBag(Player guest, Rng bagRng)
+    {
         var fresh = new RelicGrabBag();
-        fresh.Populate(guest, fallbackRng);
+        fresh.Populate(guest, bagRng);
         return fresh;
     }
 

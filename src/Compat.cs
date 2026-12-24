@@ -147,10 +147,27 @@ internal static class Compat
         return (CardReward)CardRewardCtor.Invoke(args);
     }
 
+    private static readonly MethodInfo? WithRngOverrideMethod =
+        AccessTools.Method(typeof(CardCreationOptions), "WithRngOverride", [typeof(Rng)]);
+
     internal static CardCreationOptions WithIsFromCombatIfSupported(CardCreationOptions options)
     {
         if (Enum.TryParse<CardCreationFlags>("IsFromCombat", out var flag))
             return options.WithFlags(flag);
+        return options;
+    }
+
+    internal static CardCreationOptions WithNoRarityModificationIfSupported(CardCreationOptions options)
+    {
+        if (Enum.TryParse<CardCreationFlags>("NoRarityModification", out var flag))
+            return options.WithFlags(flag);
+        return options;
+    }
+
+    internal static CardCreationOptions WithRngOverrideIfSupported(CardCreationOptions options, Rng rng)
+    {
+        if (WithRngOverrideMethod?.Invoke(options, [rng]) is CardCreationOptions updated)
+            return updated;
         return options;
     }
 

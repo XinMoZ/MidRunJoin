@@ -223,7 +223,9 @@ internal static class FullRunStressTest
             _hostReadyLogged = true;
             Log.Info("[MrjStress] HOST_READY");
         }
-        if (_lobbyReadySent || lobby.Players.Count < _expectedPlayers)
+        if (_lobbyReadySent)
+            return;
+        if (lobby.NetService.Type == NetGameType.Host && lobby.Players.Count < _expectedPlayers)
             return;
         _lobbyReadySent = true;
         lobby.SetReady(true);
@@ -398,7 +400,10 @@ internal static class FullRunStressTest
 
             var gold = rewardsSet.Rewards.OfType<GoldReward>().FirstOrDefault();
             if (gold != null)
-                await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(gold);
+            {
+                bool gOk = await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(gold);
+                Require(gOk && me.Gold > beforeGold, $"Catch-up Gold claim failed in {_segment} peer={me.NetId} (ok={gOk}, {beforeGold}->{me.Gold})");
+            }
 
             // Claim 1 CardReward (driving NCardRewardSelectionScreen)
             var cardReward = rewardsSet.Rewards.OfType<CardReward>().FirstOrDefault();
@@ -418,14 +423,18 @@ internal static class FullRunStressTest
                         }
                     }
                 }
-                await cardTask;
+                bool cOk = await cardTask;
+                Require(cOk && me.Deck.Cards.Count > beforeDeck, $"Catch-up Card claim failed in {_segment} peer={me.NetId} (ok={cOk}, deck {beforeDeck}->{me.Deck.Cards.Count})");
             }
 
             // Claim 1 non-interactive RelicReward if present
             var relicReward = rewardsSet.Rewards.OfType<RelicReward>()
                 .FirstOrDefault(r => r.Relic != null && !r.Relic.HasUponPickupEffect);
             if (relicReward != null)
-                await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(relicReward);
+            {
+                bool rOk = await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(relicReward);
+                Require(rOk && me.Relics.Count > beforeRelics, $"Catch-up Relic claim failed in {_segment} peer={me.NetId} (ok={rOk}, relics {beforeRelics}->{me.Relics.Count})");
+            }
 
             // Claim 1 PotionReward if present
             var potionReward = rewardsSet.Rewards.OfType<PotionReward>().FirstOrDefault();

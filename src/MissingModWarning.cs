@@ -53,10 +53,11 @@ internal static class MissingModWarning
     internal const string ModId = "MidRunJoin";
 
     /// <summary>
-    /// Minimum client version whose catch-up reward protocol (4-band 240..255 markers and Safe-Sync)
-    /// is compatible with this host without modifying catch-up behavior.
+    /// Minimum client version required for newly joining guests so their catch-up protocol,
+    /// unified Safe-Sync reward runner, and seed-deterministic reward generation match this host.
+    /// Existing teammates are never checked and do not need MidRunJoin installed.
     /// </summary>
-    internal static readonly Version MinCompatibleCatchUpVersion = new(0, 5, 0);
+    internal static readonly Version MinCompatibleCatchUpVersion = new(0, 5, 6);
 
     private static readonly MethodInfo? BeginRunIfAllReadyMethod =
         AccessTools.Method(typeof(LoadRunLobby), "BeginRunForAllPlayersIfAllReady");
@@ -487,14 +488,20 @@ internal static class MissingModWarning
     }
 
     /// <summary>
-    /// Evaluates a connected peer's <see cref="PeerVersionInfo"/> on the host.
-    /// Returns <c>true</c> if a host-side missing-mod warning was raised (only for newly joining guests).
-    /// Existing teammates without MidRunJoin silently trigger Safe-Sync without showing a warning popup.
+    /// Evaluates a newly joining guest's <see cref="PeerVersionInfo"/> on the host.
+    /// Existing teammates are NEVER checked and their mods/versions have zero effect on catch-up.
+    /// Returns <c>true</c> if a host-side missing-mod warning was raised for a newly joining guest.
     /// </summary>
     internal static bool ProcessPeerVersionOnHost(LoadRunLobby lobby, ulong senderId, PeerVersionInfo? versionInfo)
     {
         if (!JoinLobby.TryGetExpandedSession(lobby.Run, out var session))
             return false;
+
+        // Completely ignore existing teammates — all mod checks and interactions are strictly
+        // between Host and newly joining guests.
+        if (!session.GuestIdSet.Contains(senderId))
+            return false;
+
         if (!versionInfo.HasValue)
         {
             session.PeerModStatus[senderId] = "Unknown(no versionInfo)";
@@ -511,20 +518,10 @@ internal static class MissingModWarning
         }
 
         session.MissingModAllPeerIds.Add(senderId);
-        session.HasAnyMissingModPeer = true;
 
-        // Clear catch-up marker for this unmodded peer (if they were a guest) and downgrade
-        // any remaining pending guests in Run to Safe-Sync mode for subsequent joiners.
-        DowngradeRunMarkersForUnmoddedPeer(lobby.Run, senderId);
-
-        // Only alert the host when a NEWLY JOINING player (fresh guest or restored stashed guest)
-        // lacks a compatible MidRunJoin install. Existing teammates already in the save silently
-        // trigger Safe-Sync without popping up a warning modal.
-        if (!session.GuestIdSet.Contains(senderId))
-        {
-            Log.Info($"[MidRunJoin] Existing teammate {senderId} does not have compatible MidRunJoin ({statusLabel}); silently switched catch-up to safe-sync without warning popup.");
-            return false;
-        }
+        // Clear catch-up marker ONLY for this incompatible joining guest so they enter cleanly
+        // with starter/saved state while all compatible guests still receive Safe-Sync catch-up.
+        ClearGuestCatchUpMarker(lobby.Run, senderId);
 
         session.AcknowledgedMissingModIds.Remove(senderId);
 
@@ -546,7 +543,7 @@ internal static class MissingModWarning
             {
                 foreach (ulong id in session.MissingModPeers.Keys)
                     session.AcknowledgedMissingModIds.Add(id);
-                Log.Info($"[MidRunJoin] Host ignored missing-mod warning for {session.MissingModPeers.Count} peer(s).");
+                Log.Info($"[MidRunJoin] Host ignored missing-mod warning for {session.MissingModPeers.Count} joining guest(s).");
                 BeginRunIfAllReadyMethod?.Invoke(lobby, null);
             });
         }
@@ -603,43 +600,52 @@ internal static class MissingModWarning
     [HarmonyPrefix, HarmonyPatch(typeof(LoadRunLobby), "BeginRunLocally")]
     private static void RecordLobbyModStateBeforeBegin(LoadRunLobby __instance)
     {
-        bool allLobbyPeersHaveAnyMod = __instance.Players.All(p => p.isModded);
         bool allJoiningGuestsCompatible = true;
-        bool allPeersHaveMidRunJoin = allLobbyPeersHaveAnyMod;
 
         if (JoinLobby.TryGetExpandedSession(__instance.Run, out var session))
         {
             allJoiningGuestsCompatible = session.AllJoiningGuestsCompatible;
-            allPeersHaveMidRunJoin = allLobbyPeersHaveAnyMod && session.AllPeersHaveMidRunJoin;
 
             var hostId = __instance.NetService.NetId;
-            var lines = new List<string> { "[MidRunJoin] Peer compatibility:" };
+            var lines = new List<string> { "[MidRunJoin] Joining guest compatibility (existing teammates are never checked):" };
             for (int i = 0; i < __instance.Run.Players.Count; i++)
             {
                 ulong pid = __instance.Run.Players[i].NetId;
-                var lobbyPlayer = __instance.Players.FirstOrDefault(p => p.id == pid);
+                if (pid != hostId && !session.GuestIdSet.Contains(pid))
+                    continue;
                 string role = pid == hostId ? "Host" : session.GetPeerRole(pid).ToString();
                 string ver = pid == hostId
                     ? (typeof(Entry).Assembly.GetName().Version?.ToString(3) ?? "Host")
-                    : (session.PeerModStatus.TryGetValue(pid, out var status) ? status : (lobbyPlayer.isModded ? "Unknown(modded)" : "Missing(unmodded)"));
-                lines.Add($"  Slot={i}, PeerId={pid}, Role={role}, Version={ver}, isModded={lobbyPlayer.isModded}");
+                    : (session.PeerModStatus.TryGetValue(pid, out var status) ? status : "Unchecked");
+                lines.Add($"  Slot={i}, PeerId={pid}, Role={role}, Version={ver}");
             }
             Log.Info(string.Join("\n", lines));
         }
 
-        bool allPeersSupportFullCatchUp = allLobbyPeersHaveAnyMod && allPeersHaveMidRunJoin;
+        // Catch-up always uses unified Safe-Sync (never falls back to Full mode, even on SL).
         CatchUpCoordinator.LastLobbyAllJoiningGuestsCompatible = allJoiningGuestsCompatible;
-        CatchUpCoordinator.LastLobbyAllPeersHaveMidRunJoin = allPeersHaveMidRunJoin;
-        CatchUpCoordinator.LastLobbyAllPeersSupportFullCatchUp = allPeersSupportFullCatchUp;
+        CatchUpCoordinator.LastLobbyAllPeersHaveMidRunJoin = true;
+        CatchUpCoordinator.LastLobbyAllPeersSupportFullCatchUp = false;
 
         Log.Info(
             $"[MidRunJoin] LoadRunLobby.BeginRunLocally: " +
             $"AllJoiningGuestsCompatible={allJoiningGuestsCompatible}, " +
-            $"AllPeersHaveMidRunJoin={allPeersHaveMidRunJoin}, " +
-            $"AllPeersSupportFullCatchUp={allPeersSupportFullCatchUp}, " +
-            $"AllLobbyPeersIsModded={allLobbyPeersHaveAnyMod} (players={__instance.Players.Count}).");
+            $"EffectiveCatchUpMode=SafeSync (players={__instance.Players.Count}).");
     }
 
+    internal static void ClearGuestCatchUpMarker(SerializableRun run, ulong incompatibleGuestId)
+    {
+        foreach (var player in run.Players)
+        {
+            if (player.NetId != incompatibleGuestId || player.Relics.Count == 0)
+                continue;
+            int? rawOpt = player.Relics[0].FloorAddedToDeck;
+            if (rawOpt.HasValue && rawOpt.Value >= 240)
+                player.Relics[0].FloorAddedToDeck = 1;
+        }
+    }
+
+    // Backwards-compatible helper retained for any existing tests referencing the previous name.
     internal static void DowngradeRunMarkersForUnmoddedPeer(SerializableRun run, ulong unmoddedPeerId)
     {
         foreach (var player in run.Players)

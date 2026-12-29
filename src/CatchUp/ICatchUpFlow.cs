@@ -30,10 +30,53 @@ public interface ICatchUpFlow
 public static class CatchUpHistoryScanner
 {
     /// <summary>
+    /// Returns <c>true</c> when the current room is a live, unfinished Ancient event (e.g. Act 1 Neow,
+    /// Act 2 Darv, or Act 3 Ancient at room entry before picking a relic). In this state, a newly joined
+    /// guest will interact with the live Ancient event directly after dismissing catch-up rewards, so
+    /// <see cref="RunState.CurrentMapPointHistoryEntry"/> must NOT also be compensated in catch-up.
+    /// </summary>
+    internal static bool IsCurrentRoomLiveUnfinishedAncient(RunState state)
+    {
+        if (state.CurrentRoom is not EventRoom evRoom)
+            return false;
+        if (evRoom.IsPreFinished)
+            return false;
+
+        bool isAncientRoom = evRoom.CanonicalEvent is AncientEventModel
+            || state.CurrentMapPointHistoryEntry?.MapPointType == MapPointType.Ancient;
+        if (!isAncientRoom)
+            return false;
+
+        if (RunManager.Instance?.EventSynchronizer != null)
+        {
+            var localEvent = evRoom.LocalMutableEvent;
+            if (localEvent != null && localEvent.IsFinished)
+                return false;
+        }
+        return true;
+    }
+
+    internal static bool IsCurrentRoomLiveUnfinishedNeow(RunState state)
+    {
+        if (!IsCurrentRoomLiveUnfinishedAncient(state))
+            return false;
+        if (state.CurrentRoom is EventRoom evRoom && evRoom.CanonicalEvent is Neow)
+            return true;
+        var neowId = ModelDb.Event<Neow>().Id;
+        var cur = state.CurrentMapPointHistoryEntry;
+        if (cur != null && cur.Rooms.Any(r => r.ModelId == neowId))
+            return true;
+        return state.CurrentActIndex == 0 && state.MapPointHistory.Count > 0 && state.MapPointHistory[0].Count <= 1;
+    }
+
+    /// <summary>
     /// Enumerates completed history entries along the host's route (seat 0).
     /// When a split-path mod allows teammates to visit different rooms, entries that contain
     /// player stats but do not include the host's NetId are excluded so catch-up rewards
     /// strictly follow the host's path instead of double-counting divergent teammate rooms.
+    /// When the party is currently standing in a live, unfinished Ancient room (e.g. Act 2 Darv
+    /// before picking a relic), that current entry is excluded so the guest does not receive a
+    /// duplicate Ancient relic on top of the live event.
     /// When <paramref name="excludePlayerPresentId"/> is specified (for a restored stashed player),
     /// floors where that player already participated are skipped so only the missed delta rooms remain.
     /// </summary>
@@ -42,11 +85,16 @@ public static class CatchUpHistoryScanner
         ulong? excludePlayerPresentId = null)
     {
         ulong hostId = state.Players.Count > 0 ? state.Players[0].NetId : 0;
+        var excludeLiveAncientEntry = IsCurrentRoomLiveUnfinishedAncient(state)
+            ? state.CurrentMapPointHistoryEntry
+            : null;
         var hostEntries = new List<(int ActIndex, MegaCrit.Sts2.Core.Runs.History.MapPointHistoryEntry Entry)>();
         for (int actIdx = 0; actIdx < state.MapPointHistory.Count; actIdx++)
         {
             foreach (var entry in state.MapPointHistory[actIdx])
             {
+                if (excludeLiveAncientEntry != null && ReferenceEquals(entry, excludeLiveAncientEntry))
+                    continue;
                 if (hostId != 0 &&
                     entry.PlayerStats.Count > 0 &&
                     !entry.PlayerStats.Any(ps => ps.PlayerId == hostId))
@@ -144,8 +192,9 @@ public static class CatchUpHistoryScanner
             }
         }
 
-        // Standard Act 1 runs start with Neow; only apply fallback for fresh guests (not restored players).
-        if (!excludePlayerPresentId.HasValue && ancients == 0 && state.ExtraFields.StartedWithNeow)
+        // Standard Act 1 runs start with Neow; only apply fallback for fresh guests (not restored players
+        // and not when currently standing inside the live, unfinished Act 1 Neow room itself).
+        if (!excludePlayerPresentId.HasValue && ancients == 0 && state.ExtraFields.StartedWithNeow && !IsCurrentRoomLiveUnfinishedNeow(state))
             ancients = 1;
 
         return new CatchUpRoomCounts(
@@ -175,7 +224,7 @@ public static class CatchUpHistoryScanner
             ids.Add(modelId);
         }
 
-        if (!excludePlayerPresentId.HasValue && ids.Count == 0 && state.ExtraFields.StartedWithNeow)
+        if (!excludePlayerPresentId.HasValue && ids.Count == 0 && state.ExtraFields.StartedWithNeow && !IsCurrentRoomLiveUnfinishedNeow(state))
             ids.Add(ModelDb.Event<Neow>().Id);
 
         return ids;

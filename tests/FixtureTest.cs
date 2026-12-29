@@ -472,6 +472,60 @@ public static class FixtureTest
         Require(CatchUpHistoryScanner.GetVisitedAncientIds(splitState).Count == CatchUpHistoryScanner.GetVisitedAncientIds(state1).Count,
             "Split-path ancient list included non-host ancients");
 
+        // Verify live unfinished Ancient room (e.g. Act 2 start DARV, Act 1 start NEOW) is NOT double-compensated:
+        // 1) Act 2 DARV live & unfinished -> only Act 1 NEOW is compensated (DARV excluded because guest picks live).
+        var darvAct2Run = CloneRun(checkpoint);
+        darvAct2Run.CurrentActIndex = 1;
+        darvAct2Run.PreFinishedRoom = null;
+        var act1ForDarv = new List<MapPointHistoryEntry>
+        {
+            MakeEntry(MapPointType.Ancient, RoomType.Event, neow.Id),
+            MakeEntry(MapPointType.Monster, RoomType.Monster),
+            MakeEntry(MapPointType.Boss, RoomType.Boss)
+        };
+        var act2ForDarv = new List<MapPointHistoryEntry>
+        {
+            MakeEntry(MapPointType.Ancient, RoomType.Event, darv.Id)
+        };
+        darvAct2Run.MapPointHistory = [act1ForDarv, act2ForDarv];
+        var darvCand = InvokePrepare(darvAct2Run, [new GuestSpec(3, ModelDb.Character<Silent>())], null, HistoryBellCatchUpFlow.FlowId);
+        var darvLiveState = RunState.FromSerializable(CloneRun(darvCand));
+        var darvLiveGuest = darvLiveState.GetPlayer(3)!;
+        var liveDarvRoom = new EventRoom(darv);
+        darvLiveState.PushRoom(liveDarvRoom);
+        var liveDarvCounts = CatchUpHistoryScanner.Scan(darvLiveState);
+        var liveDarvIds = CatchUpHistoryScanner.GetVisitedAncientIds(darvLiveState);
+        var liveDarvRewards = defaultFlow.BuildSafeSyncRewards(darvLiveState, darvLiveGuest, isRestored: false);
+        var liveDarvAncients = liveDarvRewards.OfType<AncientRelicChoiceReward>().ToList();
+        Require(liveDarvCounts.AncientRooms == 1, $"Act 2 unfinished DARV must count only Act 1 NEOW (1), got {liveDarvCounts.AncientRooms}");
+        Require(liveDarvIds.Count == 1 && liveDarvIds[0] == neow.Id,
+            $"Act 2 unfinished DARV must only compensate NEOW, got [{string.Join(",", liveDarvIds.Select(id => id?.Entry ?? "null"))}]");
+        Require(liveDarvAncients.Count == 1 && liveDarvAncients[0].Ancient?.Id == neow.Id,
+            $"Act 2 unfinished DARV SafeSync must emit 1 AncientRelicChoiceReward (NEOW), got {liveDarvAncients.Count}");
+
+        // 2) Act 2 DARV already pre-finished (host saved AFTER picking Darv relic) -> BOTH NEOW and DARV are compensated!
+        AccessTools.Method(typeof(EventRoom), "MarkPreFinished")?.Invoke(liveDarvRoom, null);
+        var finishedDarvCounts = CatchUpHistoryScanner.Scan(darvLiveState);
+        var finishedDarvIds = CatchUpHistoryScanner.GetVisitedAncientIds(darvLiveState);
+        Require(finishedDarvCounts.AncientRooms == 2, $"Act 2 pre-finished DARV must count both NEOW and DARV (2), got {finishedDarvCounts.AncientRooms}");
+        Require(finishedDarvIds.Count == 2 && finishedDarvIds[0] == neow.Id && finishedDarvIds[1] == darv.Id,
+            "Act 2 pre-finished DARV must compensate both NEOW and DARV");
+
+        // 3) Act 1 NEOW live & unfinished (even with StartedWithNeow == true) -> 0 Ancients compensated!
+        var neowAct1Run = CloneRun(checkpoint);
+        neowAct1Run.CurrentActIndex = 0;
+        neowAct1Run.PreFinishedRoom = null;
+        neowAct1Run.VisitedMapCoords = [neowAct1Run.Acts[0].SavedMap!.StartingPoint.Coord];
+        neowAct1Run.MapPointHistory = [[MakeEntry(MapPointType.Ancient, RoomType.Event, neow.Id)]];
+        var neowCand = InvokePrepare(neowAct1Run, [new GuestSpec(3, ModelDb.Character<Silent>())], null, HistoryBellCatchUpFlow.FlowId);
+        var neowLiveState = RunState.FromSerializable(neowCand);
+        neowLiveState.ExtraFields.StartedWithNeow = true;
+        neowLiveState.PushRoom(new EventRoom(neow));
+        Require(CatchUpHistoryScanner.Scan(neowLiveState).AncientRooms == 0,
+            "Act 1 unfinished NEOW must compensate 0 Ancients (even with StartedWithNeow=true)");
+        Require(CatchUpHistoryScanner.GetVisitedAncientIds(neowLiveState).Count == 0,
+            "Act 1 unfinished NEOW must return 0 visited Ancient IDs");
+
         // None flow
         var noneFlow = CatchUpRegistry.GetById(NoneCatchUpFlow.FlowId);
         Require(noneFlow.BuildRewards(state1, guest1).Count == 0, "NoneCatchUpFlow must produce 0 rewards");

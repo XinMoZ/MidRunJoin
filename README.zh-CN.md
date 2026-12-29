@@ -5,7 +5,7 @@
 **在《杀戮尖塔 2》联机存档中随时添加新朋友或移除缺席队友**
 
 [![Steam Workshop](https://img.shields.io/badge/Steam%20Workshop-3844124271-1b2838?logo=steam)](https://steamcommunity.com/sharedfiles/filedetails/?id=3844124271)
-[![Version](https://img.shields.io/badge/version-0.5.6-blue)](MidRunJoin.json)
+[![Version](https://img.shields.io/badge/version-0.5.7-blue)](MidRunJoin.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![STS2 Branches](https://img.shields.io/badge/STS2-public%20%26%20public--beta-orange)](#兼容性)
 
@@ -56,7 +56,7 @@
 - **统一安全同步模式（Safe-Sync）**：
   - 所有中途补给统一通过 `SafeSyncRewardRunner` + 原版 `RewardSynchronizer`（`RewardObtainedMessage` / `CardRemovedMessage`）广播，完全脱离 `RewardsSetSynchronizer`。
   - **完全不检测老队友的 Mod 与版本**，与老队友是否装 Mod、装了什么 Mod 毫无关系，所有交互仅基于房主与新加入玩家；SL 重载时也绝不会回退到 Full 模式。
-- **房主端新玩家未安装/旧版本警告弹窗**：房主仅对**新加入玩家**通过 `GetVersionInfoForPeer` 检测是否安装了兼容版本的 `MidRunJoin`（`>= 0.5.6`）；若未安装或版本过旧，房主端弹出警告弹窗，在纵向列表中展示所有不符合条件的新玩家，并提供两个按钮：
+- **房主端新玩家未安装/旧版本警告弹窗**：房主仅对**新加入玩家**通过 `GetVersionInfoForPeer` 检测是否安装了兼容版本的 `MidRunJoin`（`>= 0.5.7`）；若未安装或版本过旧，房主端弹出警告弹窗，在纵向列表中展示所有不符合条件的新玩家，并提供两个按钮：
   1. **`打开创意工坊`**：仅通过 Steam Overlay 接口（`SteamFriends.ActivateGameOverlayToWebPage`）安全打开创意工坊页面；若当前不可用则弹出半透明 Toast 提示。
   2. **`忽视并以初始状态进入`** / **`忽视并以保存状态进入`**（同时包含新玩家与恢复暂存玩家时，优先显示 **`忽视并以初始状态进入`**）：关闭弹窗并放行开局。
 

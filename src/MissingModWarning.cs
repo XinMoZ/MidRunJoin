@@ -57,7 +57,7 @@ internal static class MissingModWarning
     /// unified Safe-Sync reward runner, and seed-deterministic reward generation match this host.
     /// Existing teammates are never checked and do not need MidRunJoin installed.
     /// </summary>
-    internal static readonly Version MinCompatibleCatchUpVersion = new(0, 5, 6);
+    internal static readonly Version MinCompatibleCatchUpVersion = new(0, 5, 7);
 
     private static readonly MethodInfo? BeginRunIfAllReadyMethod =
         AccessTools.Method(typeof(LoadRunLobby), "BeginRunForAllPlayersIfAllReady");

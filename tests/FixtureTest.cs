@@ -822,28 +822,28 @@ public static class FixtureTest
         var containsMidRunJoin = AccessTools.Method(missingModType, "ContainsMidRunJoin")!;
         var hasMidRunJoinMod = AccessTools.Method(missingModType, "HasMidRunJoinMod")!;
 
-        // Exact match & compatible versions (>= 0.5.6 / 0.6.0 / bare id / prerelease)
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0", "MidRunJoin-0.5.6" }])!,
-            "Must detect MidRunJoin-0.5.6 in mod list");
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "midrunjoin-0.5.6" }])!,
-            "Must accept case-insensitive MidRunJoin-0.5.6");
+        // Exact match & compatible versions (>= 0.5.7 / 0.6.0 / bare id / prerelease)
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0", "MidRunJoin-0.5.7" }])!,
+            "Must detect MidRunJoin-0.5.7 in mod list");
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "midrunjoin-0.5.7" }])!,
+            "Must accept case-insensitive MidRunJoin-0.5.7");
         Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.6.0" }])!,
             "Must accept newer version 0.6.0");
-        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.6-beta+abc" }])!,
+        Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.7-beta+abc" }])!,
             "Must accept prerelease/build metadata suffix");
         Require((bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin" }])!,
             "Must accept bare MidRunJoin id");
 
-        // Incompatible older versions (< 0.5.6) must NOT pass for newly joining guests
+        // Incompatible older versions (< 0.5.7) must NOT pass for newly joining guests
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.6" }])!,
+            "Older version 0.5.6 must be flagged for newly joining guests");
         Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.5" }])!,
             "Older version 0.5.5 must be flagged for newly joining guests");
-        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.5.3" }])!,
-            "Older version 0.5.3 must be flagged for newly joining guests");
         Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoin-0.4.0" }])!,
             "Incompatible old version 0.4.0 must be flagged");
 
         // No false positives on similarly named mods!
-        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoinSmoke-1.0.0", "MidRunJoinHelper-0.5.6", "NotMidRunJoin-0.5.6", "MidRunJoin_Patch-1.0.0" }])!,
+        Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "MidRunJoinSmoke-1.0.0", "MidRunJoinHelper-0.5.7", "NotMidRunJoin-0.5.7", "MidRunJoin_Patch-1.0.0" }])!,
             "Similarly named mods must NOT false-positive as MidRunJoin");
         Require(!(bool)containsMidRunJoin.Invoke(null, [new[] { "OtherMod-1.0.0" }])!,
             "Must return false when MidRunJoin is absent");
@@ -851,7 +851,7 @@ public static class FixtureTest
         // Complex shuffled mod lists across PeerVersionInfo.Serialize -> PacketReader -> TryDeserialize roundtrip
         var complexInfo = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
         complexInfo.gameplayAffectingMods = [.. Enumerable.Range(1, 15).Select(i => $"GameplayMod_{i:D2}-1.{i}.0")];
-        complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "MidRunJoin-0.5.6", "BetaAudio-3.4.5"];
+        complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "MidRunJoin-0.5.7", "BetaAudio-3.4.5"];
         var pvWriter = new PacketWriter();
         complexInfo.Serialize(pvWriter);
         var pvReader = new PacketReader();
@@ -859,7 +859,7 @@ public static class FixtureTest
         var roundtrippedInfo = new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo();
         Require(roundtrippedInfo.TryDeserialize(pvReader), "PeerVersionInfo roundtrip failed");
         Require((bool)hasMidRunJoinMod.Invoke(null, [roundtrippedInfo])!,
-            "PeerVersionInfo roundtrip with complex shuffled mod list + MidRunJoin-0.5.6 must be detected");
+            "PeerVersionInfo roundtrip with complex shuffled mod list + MidRunJoin-0.5.7 must be detected");
 
         // Same complex list WITHOUT MidRunJoin (only decoy MidRunJoinSmoke) must return false after roundtrip
         complexInfo.otherMods = ["ZetaUi-2.1.0", "AlphaQol-0.9.0", "MidRunJoinSmoke-1.0.0", "BetaAudio-3.4.5"];
@@ -1055,14 +1055,14 @@ public static class FixtureTest
         Require(!(bool)isSafeSyncRewardMethod.Invoke(null, [safeRewards[0]])!,
             "Unregistered reward must not be marked active in SafeSyncRewardRunner");
 
-        // Verify mod version status parsing (MinCompatibleCatchUpVersion == 0.5.6)
+        // Verify mod version status parsing (MinCompatibleCatchUpVersion == 0.5.7)
         var tryGetStatusMethod = AccessTools.Method(missingModType, "TryGetMidRunJoinVersionStatus")!;
-        object?[] statusArgs1 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["OtherMod-1.0.0", "MidRunJoin-0.5.6"] }, null, null];
-        Require((bool)tryGetStatusMethod.Invoke(null, statusArgs1)! && (bool)statusArgs1[2]! && (string)statusArgs1[1]! == "0.5.6",
-            $"Expected compatible status '0.5.6', got '{statusArgs1[1]}' compat={statusArgs1[2]}");
-        object?[] statusArgs2 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["MidRunJoin-0.5.5"] }, null, null];
+        object?[] statusArgs1 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["OtherMod-1.0.0", "MidRunJoin-0.5.7"] }, null, null];
+        Require((bool)tryGetStatusMethod.Invoke(null, statusArgs1)! && (bool)statusArgs1[2]! && (string)statusArgs1[1]! == "0.5.7",
+            $"Expected compatible status '0.5.7', got '{statusArgs1[1]}' compat={statusArgs1[2]}");
+        object?[] statusArgs2 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["MidRunJoin-0.5.6"] }, null, null];
         Require((bool)tryGetStatusMethod.Invoke(null, statusArgs2)! && !(bool)statusArgs2[2]! && ((string)statusArgs2[1]!).Contains("Incompatible"),
-            $"Expected Incompatible(0.5.5), got '{statusArgs2[1]}' compat={statusArgs2[2]}");
+            $"Expected Incompatible(0.5.6), got '{statusArgs2[1]}' compat={statusArgs2[2]}");
         object?[] statusArgs3 = [new MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo { otherMods = ["QuickSL-1.2.0"] }, null, null];
         Require(!(bool)tryGetStatusMethod.Invoke(null, statusArgs3)! && !(bool)statusArgs3[2]! && (string)statusArgs3[1]! == "Missing",
             $"Expected Missing status for other-modded peer, got '{statusArgs3[1]}' compat={statusArgs3[2]}");
@@ -1316,19 +1316,19 @@ public static class FixtureTest
                 "Existing teammate without MidRunJoin must NOT attach warning modal");
             Require(lobby.IsAboutToBeginGame(), "Existing teammate without MidRunJoin must NOT block IsAboutToBeginGame");
 
-            // 2) Newly joined guest (seat 3) WITH compatible latest MidRunJoin-0.5.6 among many shuffled mods must NOT warn.
+            // 2) Newly joined guest (seat 3) WITH compatible latest MidRunJoin-0.5.7 among many shuffled mods must NOT warn.
             var moddedGuest3 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
             moddedGuest3.gameplayAffectingMods = ["ModA-1.0.0", "ModB-2.0.0"];
-            moddedGuest3.otherMods = ["ZMod-1.0.0", "MidRunJoin-0.5.6", "AMod-3.0.0"];
+            moddedGuest3.otherMods = ["ZMod-1.0.0", "MidRunJoin-0.5.7", "AMod-3.0.0"];
             Require(!(bool)processPeerVersion.Invoke(null, [lobby, 3UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)moddedGuest3])!,
-                "Guest 3 with compatible MidRunJoin-0.5.6 must NOT raise warning");
+                "Guest 3 with compatible MidRunJoin-0.5.7 must NOT raise warning");
 
-            // 2b) Newly joined guest (seat 4) with older MidRunJoin-0.5.5 MUST warn (minimum version bumped to 0.5.6).
+            // 2b) Newly joined guest (seat 4) with older MidRunJoin-0.5.6 MUST warn (minimum version bumped to 0.5.7).
             var oldGuest4 = MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo.LocalDefault();
             oldGuest4.gameplayAffectingMods = [];
-            oldGuest4.otherMods = ["MidRunJoin-0.5.5"];
+            oldGuest4.otherMods = ["MidRunJoin-0.5.6"];
             Require((bool)processPeerVersion.Invoke(null, [lobby, 4UL, (MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo?)oldGuest4])!,
-                "Guest 4 with older MidRunJoin-0.5.5 must raise host warning");
+                "Guest 4 with older MidRunJoin-0.5.6 must raise host warning");
             Require(lobby.Run.Players[3].Relics[0].FloorAddedToDeck == 1,
                 "Incompatible guest 4 catch-up marker must be cleared to 1");
             Require(lobby.Run.Players[2].Relics[0].FloorAddedToDeck == 244,

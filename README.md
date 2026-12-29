@@ -5,7 +5,7 @@
 **Join friends mid-run or adjust your multiplayer party roster in *Slay the Spire 2***
 
 [![Steam Workshop](https://img.shields.io/badge/Steam%20Workshop-3844124271-1b2838?logo=steam)](https://steamcommunity.com/sharedfiles/filedetails/?id=3844124271)
-[![Version](https://img.shields.io/badge/version-0.5.6-blue)](MidRunJoin.json)
+[![Version](https://img.shields.io/badge/version-0.5.7-blue)](MidRunJoin.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![STS2 Branches](https://img.shields.io/badge/STS2-public%20%26%20public--beta-orange)](#compatibility)
 
@@ -56,7 +56,7 @@ Scans the **host's route** in `MapPointHistory` (compatible with split-path mods
 - **Unified Safe-Sync (Zero dependency on existing teammates)**:
   - All catch-up rewards always run locally on the joining guest via `SafeSyncRewardRunner` and STS2's native `RewardSynchronizer` (`RewardObtainedMessage` / `CardRemovedMessage`), completely detached from `RewardsSetSynchronizer`.
   - **Existing teammates' mods/versions are never checked and never matter**—all interactions are strictly between the host and newly joining guests, and SL reloads never fall back to lockstep `RewardsSetSynchronizer` mode.
-- **Host-side missing-mod warning modal**: When the host detects one or more **newly joining guests** without a compatible `MidRunJoin` version (`>= 0.5.6`, via `GetVersionInfoForPeer`), a modal lists those guests in a vertical list with role badges and two buttons:
+- **Host-side missing-mod warning modal**: When the host detects one or more **newly joining guests** without a compatible `MidRunJoin` version (`>= 0.5.7`, via `GetVersionInfoForPeer`), a modal lists those guests in a vertical list with role badges and two buttons:
   1. **Open Workshop**: Opens the Steam Workshop page securely via Steam Overlay (`SteamFriends.ActivateGameOverlayToWebPage`), or displays a translucent toast if Steam Overlay is unavailable.
   2. **Ignore & Enter with Starter State** / **Ignore & Enter with Saved State** *(Starter State takes priority if both fresh guests and restored guests are missing a compatible version)*.
 
